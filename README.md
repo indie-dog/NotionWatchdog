@@ -29,6 +29,11 @@ Only the Notion user configured as `MY_NOTION_USER_ID` can use update commands. 
 
   The Notion comment includes an `Open task` link, and the email includes a task link after the quoted message.
 - `/update rn` is shorthand for required plus notify.
+- The watchdog replies on the task with command confirmation:
+  - `Update clock reset.` for `/update done`
+  - `Update required flag set.` for `/update required`
+  - `Notification sent to email@emailservice.com.` for `/update notify`
+- If an update command cannot be applied or its notification cannot be sent, the task receives `Command failed: ...` with a safe, concise failure reason.
 
 ## Configure Notion
 

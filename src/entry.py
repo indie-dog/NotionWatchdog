@@ -648,14 +648,31 @@ class Watchdog:
             comment_id = comment["id"]
             if command["done"]:
                 update_required = False
+                await self._confirm_admin_command(
+                    scope,
+                    comment_id,
+                    page_id,
+                    "Update clock reset.",
+                    now,
+                    state,
+                )
             elif command["required"] or command["notify"]:
                 update_required = True
+                if command["required"] and not command["notify"]:
+                    await self._confirm_admin_command(
+                        scope,
+                        comment_id,
+                        page_id,
+                        "Update required flag set.",
+                        now,
+                        state,
+                    )
 
             if not command["notify"]:
                 continue
 
             key = stable_key(comment_id)
-            if not state.has(scope, "admin-notify", key, "comment"):
+            try:
                 contents = command["contents"]
                 if contents:
                     quoted_contents = "\n".join(
@@ -667,39 +684,91 @@ class Watchdog:
                 else:
                     owner_message = "Update required"
                     public_message = "Update required"
-                owner_people = await self._people(owners)
-                rich_text = [
-                    self._mention(person["id"]) for person in owner_people
-                ] + self._text(f" {public_message}")
-                if contents:
-                    rich_text.extend(
-                        self._text("\n")
-                        + [
-                            {
-                                "type": "text",
-                                "text": {
-                                    "content": "Open task",
-                                    "link": {"url": url},
-                                },
-                            }
-                        ]
-                    )
-                else:
-                    rich_text.extend(self._text(f"\n{url}"))
-                await self.notion.add_comment(page_id, rich_text)
-                state.mark(scope, "admin-notify", key, "comment", now)
 
-            if not state.has(scope, "admin-notify", key, "sent"):
-                recipients = await self._people(owners)
-                await self._send_email(
-                    [person["email"] for person in recipients],
-                    f"Update required: {title}",
-                    f"{owner_message}\n\nTask: {url}",
-                    f"admin-notify:{page_id}:{key}",
-                )
-                state.mark(scope, "admin-notify", key, "sent", now)
+                if not state.has(scope, "admin-notify", key, "comment"):
+                    owner_people = await self._people(owners)
+                    rich_text = [
+                        self._mention(person["id"]) for person in owner_people
+                    ] + self._text(f" {public_message}")
+                    if contents:
+                        rich_text.extend(
+                            self._text("\n")
+                            + [
+                                {
+                                    "type": "text",
+                                    "text": {
+                                        "content": "Open task",
+                                        "link": {"url": url},
+                                    },
+                                }
+                            ]
+                        )
+                    else:
+                        rich_text.extend(self._text(f"\n{url}"))
+                    await self.notion.add_comment(page_id, rich_text)
+                    state.mark(scope, "admin-notify", key, "comment", now)
+
+                if not state.has(scope, "admin-notify", key, "sent"):
+                    recipients = await self._people(owners)
+                    await self._send_email(
+                        [person["email"] for person in recipients],
+                        f"Update required: {title}",
+                        f"{owner_message}\n\nTask: {url}",
+                        f"admin-notify:{page_id}:{key}",
+                    )
+                    state.mark(scope, "admin-notify", key, "sent", now)
+                    email_addresses = ", ".join(
+                        person["email"] for person in recipients
+                    )
+                    await self._confirm_admin_command(
+                        scope,
+                        comment_id,
+                        page_id,
+                        f"Notification sent to {email_addresses}.",
+                        now,
+                        state,
+                    )
+            except Exception as error:
+                safe_error = " ".join(str(error).split())[:300]
+                try:
+                    await self._confirm_admin_command(
+                        scope,
+                        comment_id,
+                        page_id,
+                        f"Command failed: {safe_error}",
+                        now,
+                        state,
+                    )
+                except Exception:
+                    print(
+                        json.dumps(
+                            {
+                                "event": "admin_command_failure",
+                                "task": page_id,
+                                "error": safe_error,
+                            }
+                        )
+                    )
 
         return update_required
+
+    async def _confirm_admin_command(
+        self,
+        scope: str,
+        comment_id: str,
+        page_id: str,
+        message: str,
+        now: datetime,
+        state: PersistentState,
+    ) -> None:
+        key = stable_key(comment_id)
+        if state.has(scope, "admin-confirm", key, "sent"):
+            return
+        await self.notion.add_comment(
+            page_id,
+            self._text(message),
+        )
+        state.mark(scope, "admin-confirm", key, "sent", now)
 
     async def _process_sentiment_comments(
         self,

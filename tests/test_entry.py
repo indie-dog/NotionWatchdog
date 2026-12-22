@@ -207,15 +207,96 @@ class EntryFeatureTests(unittest.TestCase):
         self.assertIn("Update required", repr(watchdog.notion.added_comments[0][1]))
         self.assertIn(
             "> Please add test results by Friday",
-            repr(watchdog.notion.added_comments[1][1]),
+            repr(watchdog.notion.added_comments[2][1]),
         )
-        comment_rich_text = watchdog.notion.added_comments[1][1]
+        comment_rich_text = watchdog.notion.added_comments[2][1]
         links = [
             item["text"].get("link", {}).get("url")
             for item in comment_rich_text
             if item.get("type") == "text"
         ]
         self.assertIn("https://notion.so/task", links)
+        all_confirmation_text = repr(watchdog.notion.added_comments)
+        self.assertIn("Notification sent to owner@example.com.", all_confirmation_text)
+
+    def test_admin_done_and_required_confirmations(self):
+        watchdog = entry.Watchdog.__new__(entry.Watchdog)
+        watchdog.manager_id = "manager-id"
+        watchdog.notion = FakeNotion()
+        state = entry.PersistentState(
+            FakeKV(), "task-key", {"version": 1, "cursor": None, "events": {}}
+        )
+        now = datetime(2026, 12, 22, 10, tzinfo=timezone.utc)
+        comments = [
+            {
+                "id": "done-command",
+                "created_time": "2026-12-22T09:00:00Z",
+                "created_by": {"type": "person", "id": "manager-id"},
+                "rich_text": [{"plain_text": "/update done"}],
+            },
+            {
+                "id": "required-command",
+                "created_time": "2026-12-22T09:30:00Z",
+                "created_by": {"type": "person", "id": "manager-id"},
+                "rich_text": [{"plain_text": "/update required"}],
+            },
+        ]
+
+        update_required = asyncio.run(
+            watchdog._process_admin_update_commands(
+                comments,
+                "task-id",
+                "Drive train",
+                "https://notion.so/task",
+                [],
+                now,
+                state,
+            )
+        )
+
+        self.assertTrue(update_required)
+        confirmation_text = repr(watchdog.notion.added_comments)
+        self.assertIn("Update clock reset.", confirmation_text)
+        self.assertIn("Update required flag set.", confirmation_text)
+
+    def test_admin_notify_failure_posts_failure_comment(self):
+        watchdog = entry.Watchdog.__new__(entry.Watchdog)
+        watchdog.manager_id = "manager-id"
+        watchdog.notion = FakeNotion()
+
+        async def people(_owners):
+            return [{"id": "owner-id", "name": "Owner", "email": "owner@example.com"}]
+
+        async def fail_email(*_args):
+            raise entry.WatchdogError("Resend unavailable")
+
+        watchdog._people = people
+        watchdog._send_email = fail_email
+        state = entry.PersistentState(
+            FakeKV(), "task-key", {"version": 1, "cursor": None, "events": {}}
+        )
+        command = {
+            "id": "notify-command",
+            "created_time": "2026-12-22T09:00:00Z",
+            "created_by": {"type": "person", "id": "manager-id"},
+            "rich_text": [{"plain_text": "/update notify"}],
+        }
+
+        update_required = asyncio.run(
+            watchdog._process_admin_update_commands(
+                [command],
+                "task-id",
+                "Drive train",
+                "https://notion.so/task",
+                [{"id": "owner-id"}],
+                datetime(2026, 12, 22, 10, tzinfo=timezone.utc),
+                state,
+            )
+        )
+
+        self.assertTrue(update_required)
+        confirmation_text = repr(watchdog.notion.added_comments)
+        self.assertIn("Command failed: Resend unavailable", confirmation_text)
 
     def test_sprint_end_alert_is_deduplicated_in_kv(self):
         watchdog = entry.Watchdog.__new__(entry.Watchdog)
