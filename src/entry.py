@@ -14,11 +14,9 @@ from workers import Response, WorkerEntrypoint
 from logic import (
     comment_sentiment,
     find_active_sprint,
-    escalation_due,
     is_done,
     is_human_comment,
     latest_valid_update,
-    marker,
     marker_index,
     owner_users,
     parse_notion_date,
@@ -177,6 +175,123 @@ class NotionClient:
         return await self._request("GET", f"/users/{quote(user_id, safe='')}")
 
 
+class PersistentState:
+    def __init__(self, namespace: Any, key: str, data: dict[str, Any]):
+        self.namespace = namespace
+        self.key = key
+        self.data = data
+        self.dirty = False
+
+    @classmethod
+    async def load(cls, namespace: Any, key: str) -> PersistentState:
+        raw = await namespace.get(key)
+        if raw is None:
+            data: dict[str, Any] = {"version": 1, "cursor": None, "events": {}}
+        elif isinstance(raw, str):
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError as error:
+                raise WatchdogError("Stored watchdog KV state is not valid JSON.") from error
+        else:
+            raise WatchdogError("Stored watchdog KV state is not text.")
+        if (
+            not isinstance(data, dict)
+            or data.get("version") != 1
+            or not isinstance(data.get("events"), dict)
+            or (data.get("cursor") is not None and not isinstance(data.get("cursor"), str))
+        ):
+            raise WatchdogError("Stored watchdog KV state has an unsupported shape.")
+        return cls(namespace, key, data)
+
+    def _event_id(self, scope: str, kind: str, key: str) -> str:
+        return f"{scope}/{kind}/{key}"
+
+    def has(self, scope: str, kind: str, key: str, state: str) -> bool:
+        event = self.data["events"].get(self._event_id(scope, kind, key), {})
+        return isinstance(event, dict) and isinstance(event.get(state), str)
+
+    def event_time(
+        self, scope: str, kind: str, key: str, state: str
+    ) -> datetime | None:
+        event = self.data["events"].get(self._event_id(scope, kind, key), {})
+        value = event.get(state) if isinstance(event, dict) else None
+        return parse_timestamp(value) if isinstance(value, str) else None
+
+    def mark(
+        self,
+        scope: str,
+        kind: str,
+        key: str,
+        state: str,
+        when: datetime,
+    ) -> None:
+        event_id = self._event_id(scope, kind, key)
+        event = self.data["events"].setdefault(event_id, {})
+        if not isinstance(event, dict):
+            raise WatchdogError(f"Invalid event value in stored KV state: {event_id}.")
+        event[state] = when.astimezone(timezone.utc).isoformat()
+        self.dirty = True
+
+    def events(self, scope: str, kind: str) -> list[tuple[str, dict[str, Any]]]:
+        prefix = f"{scope}/{kind}/"
+        matches = []
+        for event_id, values in self.data["events"].items():
+            if event_id.startswith(prefix) and isinstance(values, dict):
+                matches.append((event_id[len(prefix) :], values))
+        return matches
+
+    def import_comments(self, scope: str, comments: list[dict[str, Any]]) -> None:
+        for (kind, key, state), comment in marker_index(comments).items():
+            if kind == "sentiment-cursor" and scope == "sprint" and state == "sent":
+                if key.isdigit() and len(key) == 13:
+                    cursor = datetime.fromtimestamp(
+                        int(key) / 1000, tz=timezone.utc
+                    ).isoformat()
+                    current = self.data.get("cursor")
+                    if current is None or parse_timestamp(cursor) > parse_timestamp(current):
+                        self.data["cursor"] = cursor
+                        self.dirty = True
+                continue
+            if self.has(scope, kind, key, state):
+                continue
+            self.mark(
+                scope,
+                kind,
+                key,
+                state,
+                parse_timestamp(comment["created_time"]),
+            )
+        if scope == "sprint":
+            prefix = "Daily digest sent: "
+            for comment in comments:
+                text = rich_text_plain_text(comment.get("rich_text", [])).strip()
+                if not text.startswith(prefix):
+                    continue
+                day = text[len(prefix) :]
+                try:
+                    date.fromisoformat(day)
+                except ValueError:
+                    continue
+                if not self.has("sprint", "digest", day, "sent"):
+                    self.mark(
+                        "sprint",
+                        "digest",
+                        day,
+                        "sent",
+                        parse_timestamp(comment["created_time"]),
+                    )
+
+    async def save(self) -> None:
+        if not self.dirty:
+            return
+        await self.namespace.put(
+            self.key,
+            json.dumps(self.data, separators=(",", ":")),
+            {"expirationTtl": 90 * 24 * 60 * 60},
+        )
+        self.dirty = False
+
+
 class Watchdog:
     def __init__(self, env: Any):
         self.env = env
@@ -264,46 +379,61 @@ class Watchdog:
         ).get("date", {})
         sprint_end = parse_notion_date(sprint_dates["end"])
         sprint_comments = await self.notion.comments(sprint_id)
-        await self._process_sprint_end(
-            active_sprint, sprint_comments, sprint_end, now, sprint_title
+        state = await PersistentState.load(
+            self.env.WATCHDOG_STATE, f"notion-watchdog:v1:{sprint_id}"
         )
-        sprint_comments = await self.notion.comments(sprint_id)
-        sentiment_markers = marker_index(sprint_comments)
-        cursor_times = []
-        for kind, key, state in sentiment_markers:
-            if (
-                kind == "sentiment-cursor"
-                and state == "sent"
-                and key.isdigit()
-                and len(key) == 13
-            ):
-                cursor_time = datetime.fromtimestamp(
-                    int(key) / 1000, tz=timezone.utc
-                )
-                if cursor_time <= now:
-                    cursor_times.append(cursor_time)
-        if cursor_times:
-            sentiment_since = max(sentiment_since, max(cursor_times))
+        state.import_comments("sprint", sprint_comments)
+        try:
+            await self._process_sprint_end(
+                active_sprint, sprint_end, now, sprint_title, state
+            )
+        except Exception:
+            await state.save()
+            raise
+        stored_cursor = state.data.get("cursor")
+        if isinstance(stored_cursor, str):
+            cursor_time = parse_timestamp(stored_cursor)
+            if cursor_time <= now:
+                sentiment_since = max(sentiment_since, cursor_time)
 
         task_filter = {
             "property": self.sprint_relation_property,
             "relation": {"contains": sprint_id},
         }
-        tasks = await self.notion.query_pages(
-            task_source,
-            [
-                self.owner_property,
-                self.status_property,
-                self.sprint_relation_property,
-            ],
-            task_filter,
-        )
+        try:
+            tasks = await self.notion.query_pages(
+                task_source,
+                [
+                    self.owner_property,
+                    self.status_property,
+                    self.sprint_relation_property,
+                ],
+                task_filter,
+            )
+        except Exception:
+            await state.save()
+            raise
         task_records: list[tuple[dict[str, Any], list[dict[str, Any]], bool]] = []
         for task in tasks:
             if task.get("is_archived") or task.get("in_trash"):
                 continue
             done = is_done(task, self.status_property, self.done_statuses)
-            task_comments = await self.notion.comments(task["id"])
+            try:
+                task_comments = await self.notion.comments(task["id"])
+                state.import_comments(f"task:{task['id']}", task_comments)
+            except Exception as error:
+                task_name = property_title(task)
+                failures.append(f"{task_name}: {error}")
+                print(
+                    json.dumps(
+                        {
+                            "event": "task_error",
+                            "task": task_name,
+                            "error": str(error),
+                        }
+                    )
+                )
+                continue
             if done:
                 task_records.append((task, task_comments, done))
                 continue
@@ -313,8 +443,7 @@ class Watchdog:
                     now,
                     sentiment_since,
                     task_comments,
-                    sprint_id,
-                    sentiment_markers,
+                    state,
                 )
                 counts["tasks"] = int(counts["tasks"]) + 1
                 counts["sentiment_alerts"] = (
@@ -336,26 +465,26 @@ class Watchdog:
             task_records.append((task, task_comments, done))
 
         if failures:
+            await state.save()
             raise WatchdogError(
                 f"{len(failures)} active-sprint task(s) failed: {'; '.join(failures)}"
             )
-        cursor_key = str(int(now.timestamp() * 1000))
-        await self.notion.add_comment(
-            sprint_id,
-            self._text(
-                f"[{marker('sentiment-cursor', cursor_key, 'sent')}]"
-            ),
-        )
+        state.data["cursor"] = now.isoformat()
+        state.dirty = True
         if now.hour >= self.daily_digest_hour:
-            counts["digest_sent"] = await self._send_daily_digest(
-                active_sprint,
-                sprint_end,
-                sprint_comments,
-                sentiment_markers,
-                task_records,
-                now,
-                sprint_title,
-            )
+            try:
+                counts["digest_sent"] = await self._send_daily_digest(
+                    active_sprint,
+                    sprint_end,
+                    task_records,
+                    now,
+                    sprint_title,
+                    state,
+                )
+            except Exception:
+                await state.save()
+                raise
+        await state.save()
         return counts
 
     async def _process_task(
@@ -364,90 +493,109 @@ class Watchdog:
         now: datetime,
         sentiment_since: datetime,
         comments: list[dict[str, Any]],
-        sprint_id: str,
-        sprint_markers: dict[tuple[str, str, str], dict[str, Any]],
+        state: PersistentState,
     ) -> int:
         page_id = task["id"]
         title = property_title(task)
         url = task.get("url", "")
         owners = owner_users(task, self.owner_property)
+        scope = f"task:{page_id}"
         sentiment_alerts = await self._process_sentiment_comments(
             comments,
             page_id,
             title,
             url,
-            sprint_id,
             now,
             sentiment_since,
-            sprint_markers,
+            state,
         )
-        markers = marker_index(comments)
         comments_by_id = {comment.get("id"): comment for comment in comments}
 
-        for (kind, key, state), _comment in list(markers.items()):
-            if state != "comment":
-                continue
-            if (kind, key, "sent") in markers:
-                continue
-            await self._deliver_pending_task_event(
-                kind, key, page_id, title, url, owners, comments_by_id
-            )
-            markers = marker_index(await self.notion.comments(page_id))
-        comments = await self.notion.comments(page_id)
-        comments_by_id = {comment.get("id"): comment for comment in comments}
+        for kind in ("short", "stage1", "stage2"):
+            for key, values in state.events(scope, kind):
+                if "comment" not in values or "sent" in values:
+                    continue
+                await self._deliver_pending_task_event(
+                    kind, key, page_id, title, url, owners, comments_by_id
+                )
+                state.mark(scope, kind, key, "sent", now)
 
         for short_comment in short_human_comments(comments, self.min_comment_chars):
             comment_id = short_comment.get("id")
             if not comment_id:
                 continue
-            key = comment_id
-            current_markers = marker_index(comments)
-            if ("short", key, "comment") not in current_markers:
-                await self._post_short_comment_event(page_id, title, url, short_comment)
-                comments = await self.notion.comments(page_id)
-                current_markers = marker_index(comments)
-            if ("short", key, "sent") not in current_markers:
-                await self._deliver_pending_task_event(
-                    "short", key, page_id, title, url, owners, {comment_id: short_comment}
+            if not state.has(scope, "short", comment_id, "comment"):
+                result = await self._post_short_comment_event(
+                    page_id, title, url, short_comment
                 )
-                comments = await self.notion.comments(page_id)
+                state.mark(
+                    scope,
+                    "short",
+                    comment_id,
+                    "comment",
+                    parse_timestamp(result["created_time"])
+                    if isinstance(result.get("created_time"), str)
+                    else now,
+                )
+            if not state.has(scope, "short", comment_id, "sent"):
+                await self._deliver_pending_task_event(
+                    "short",
+                    comment_id,
+                    page_id,
+                    title,
+                    url,
+                    owners,
+                    {comment_id: short_comment},
+                )
+                state.mark(scope, "short", comment_id, "sent", now)
 
-        comments = await self.notion.comments(page_id)
-        markers = marker_index(comments)
         last_update, update_id = latest_valid_update(
             comments, task["created_time"], self.min_comment_chars
         )
         cycle = stable_key(update_id)
         if now - last_update >= INACTIVITY:
-            if ("stage1", cycle, "comment") not in markers:
-                await self._post_stage_comment(
-                    "stage1", cycle, page_id, title, url, owners
+            if not state.has(scope, "stage1", cycle, "comment"):
+                result = await self._post_stage_comment(
+                    "stage1", page_id, title, url, owners
                 )
+                state.mark(
+                    scope,
+                    "stage1",
+                    cycle,
+                    "comment",
+                    parse_timestamp(result["created_time"])
+                    if isinstance(result.get("created_time"), str)
+                    else now,
+                )
+            if not state.has(scope, "stage1", cycle, "sent"):
                 await self._deliver_pending_task_event(
                     "stage1", cycle, page_id, title, url, owners, {}
                 )
-                markers = marker_index(await self.notion.comments(page_id))
+                state.mark(scope, "stage1", cycle, "sent", now)
 
-        stage1 = markers.get(("stage1", cycle, "comment"))
-        if stage1 and ("stage1", cycle, "sent") not in markers:
-            await self._deliver_pending_task_event(
-                "stage1", cycle, page_id, title, url, owners, {}
-            )
-            comments = await self.notion.comments(page_id)
-            markers = marker_index(comments)
-            stage1 = markers.get(("stage1", cycle, "comment"))
-        if escalation_due(
-            stage1,
-            ("stage1", cycle, "sent") in markers,
-            ("stage2", cycle, "comment") in markers,
-            now,
+        stage1_time = state.event_time(scope, "stage1", cycle, "comment")
+        if (
+            stage1_time is not None
+            and state.has(scope, "stage1", cycle, "sent")
+            and not state.has(scope, "stage2", cycle, "comment")
+            and now - stage1_time >= INACTIVITY
         ):
-            await self._post_stage_comment(
-                "stage2", cycle, page_id, title, url, owners
+            result = await self._post_stage_comment(
+                "stage2", page_id, title, url, owners
+            )
+            state.mark(
+                scope,
+                "stage2",
+                cycle,
+                "comment",
+                parse_timestamp(result["created_time"])
+                if isinstance(result.get("created_time"), str)
+                else now,
             )
             await self._deliver_pending_task_event(
                 "stage2", cycle, page_id, title, url, owners, {}
             )
+            state.mark(scope, "stage2", cycle, "sent", now)
         return sentiment_alerts
 
     async def _process_sentiment_comments(
@@ -456,10 +604,9 @@ class Watchdog:
         page_id: str,
         title: str,
         url: str,
-        sprint_id: str,
         now: datetime,
         since: datetime,
-        sprint_markers: dict[tuple[str, str, str], dict[str, Any]],
+        state: PersistentState,
     ) -> int:
         alert_count = 0
         for comment in comments:
@@ -475,16 +622,13 @@ class Watchdog:
             if hybrid >= self.sentiment_threshold:
                 continue
             comment_key = stable_key(comment["id"])
-            comment_marker_key = ("sentiment-comment", comment_key, "sent")
-            if comment_marker_key in sprint_markers:
-                marker_comment = sprint_markers[comment_marker_key]
-                event_day = now.date()
-                if isinstance(marker_comment.get("created_time"), str):
-                    event_day = parse_timestamp(
-                        marker_comment["created_time"]
-                    ).date()
-                await self._record_sentiment_day(
-                    page_id, event_day, sprint_id, sprint_markers
+            if state.has("sprint", "sentiment-comment", comment_key, "sent"):
+                recorded_time = state.event_time(
+                    "sprint", "sentiment-comment", comment_key, "sent"
+                )
+                event_day = recorded_time.date() if recorded_time else now.date()
+                self._record_sentiment_day(
+                    page_id, event_day, state, recorded_time or now
                 )
                 continue
 
@@ -502,54 +646,38 @@ class Watchdog:
                 ),
                 f"sentiment:{comment['id']}",
             )
-            event_day = now.date()
-            result = await self.notion.add_comment(
-                sprint_id,
-                self._text(
-                    f"[{marker('sentiment-comment', comment_key, 'sent')}]"
-                ),
+            state.mark(
+                "sprint", "sentiment-comment", comment_key, "sent", now
             )
-            sprint_markers[comment_marker_key] = result
-            if isinstance(result.get("created_time"), str):
-                event_day = parse_timestamp(result["created_time"]).date()
-            await self._record_sentiment_day(
-                page_id, event_day, sprint_id, sprint_markers
-            )
+            self._record_sentiment_day(page_id, now.date(), state, now)
             alert_count += 1
         return alert_count
 
-    async def _record_sentiment_day(
+    def _record_sentiment_day(
         self,
         task_id: str,
         event_day: date,
-        sprint_id: str,
-        sprint_markers: dict[tuple[str, str, str], dict[str, Any]],
+        state: PersistentState,
+        when: datetime,
     ) -> None:
         task_day_key = stable_key(f"{task_id}:{event_day.isoformat()}")
-        marker_key = ("sentiment-day", task_day_key, "sent")
-        if marker_key in sprint_markers:
-            return
-        result = await self.notion.add_comment(
-            sprint_id,
-            self._text(f"[{marker('sentiment-day', task_day_key, 'sent')}]"),
-        )
-        sprint_markers[marker_key] = result
+        if not state.has("sprint", "sentiment-day", task_day_key, "sent"):
+            state.mark("sprint", "sentiment-day", task_day_key, "sent", when)
 
     async def _send_daily_digest(
         self,
         sprint: dict[str, Any],
         sprint_end: date,
-        sprint_comments: list[dict[str, Any]],
-        sprint_markers: dict[tuple[str, str, str], dict[str, Any]],
         task_records: list[
             tuple[dict[str, Any], list[dict[str, Any]], bool]
         ],
         now: datetime,
         sprint_title: str,
+        state: PersistentState,
     ) -> bool:
         today = now.date()
         day_key = today.isoformat()
-        if ("digest", day_key, "sent") in marker_index(sprint_comments):
+        if state.has("sprint", "digest", day_key, "sent"):
             return False
 
         completed: set[str] = set()
@@ -580,26 +708,23 @@ class Watchdog:
                 if valid_comment(comment, self.min_comment_chars):
                     if parse_timestamp(comment["created_time"]).date() == today:
                         updated.add(title)
-                comment_markers = marker_index([comment])
-                for (kind, _key, state), event in comment_markers.items():
+
+            task_scope = f"task:{task_id}"
+            for kind, reason in (
+                ("stage1", "48-hour reminder"),
+                ("stage2", "escalation"),
+                ("short", "short-comment nudge"),
+            ):
+                for _key, values in state.events(task_scope, kind):
+                    timestamp = values.get("comment")
                     if (
-                        state == "comment"
-                        and kind in {"stage1", "stage2", "short"}
-                        and parse_timestamp(event["created_time"]).date() == today
+                        isinstance(timestamp, str)
+                        and parse_timestamp(timestamp).date() == today
                     ):
-                        reason = {
-                            "stage1": "48-hour reminder",
-                            "stage2": "escalation",
-                            "short": "short-comment nudge",
-                        }[kind]
                         attention.setdefault(title, set()).add(reason)
 
             task_day_key = stable_key(f"{task_id}:{day_key}")
-            if (
-                "sentiment-day",
-                task_day_key,
-                "sent",
-            ) in sprint_markers:
+            if state.has("sprint", "sentiment-day", task_day_key, "sent"):
                 attention.setdefault(title, set()).add("negative sentiment flag")
 
         progress = [
@@ -629,12 +754,9 @@ class Watchdog:
             f"digest:{sprint['id']}:{day_key}",
         )
         await self.notion.add_comment(
-            sprint["id"],
-            self._text(
-                f"Daily digest sent: {day_key} "
-                f"[{marker('digest', day_key, 'sent')}]"
-            ),
+            sprint["id"], self._text(f"Daily digest sent: {day_key}")
         )
+        state.mark("sprint", "digest", day_key, "sent", now)
         return True
 
     async def _post_short_comment_event(
@@ -643,47 +765,44 @@ class Watchdog:
         title: str,
         url: str,
         source_comment: dict[str, Any],
-    ) -> None:
+    ) -> dict[str, Any]:
         author = source_comment.get("created_by", {})
         person = await self._person(author)
         message = (
-            f"Please add at least {self.min_comment_chars} characters of detail "
+            f"Watchdog: Please add at least {self.min_comment_chars} characters of detail "
             f"to your update on “{title}”. Short comments do not reset the "
             f"48-hour inactivity timer. {url}"
         )
-        await self.notion.add_comment(
+        return await self.notion.add_comment(
             page_id,
             [self._mention(person["id"])]
-            + self._text(
-                f" {message} [{marker('short', source_comment['id'], 'comment')}]"
-            ),
+            + self._text(f" {message}"),
         )
 
     async def _post_stage_comment(
         self,
         kind: str,
-        key: str,
         page_id: str,
         title: str,
         url: str,
         owners: list[dict[str, Any]],
-    ) -> None:
+    ) -> dict[str, Any]:
         owner_people = await self._people(owners)
         mentions = [self._mention(person["id"]) for person in owner_people]
         if kind == "stage2":
             mentions.append(self._mention(self.manager_id))
             message = (
-                f"Escalation: “{title}” still has no detailed update 48 hours "
+                f"Watchdog escalation: “{title}” still has no detailed update 48 hours "
                 f"after the reminder. Please post a progress update. {url}"
             )
         else:
             message = (
-                f"Reminder: “{title}” has had no detailed update for 48 hours. "
+                f"Watchdog reminder: “{title}” has had no detailed update for 48 hours. "
                 f"Please post a progress update. {url}"
             )
-        await self.notion.add_comment(
+        return await self.notion.add_comment(
             page_id,
-            mentions + self._text(f" {message} [{marker(kind, key, 'comment')}]"),
+            mentions + self._text(f" {message}"),
         )
 
     async def _deliver_pending_task_event(
@@ -737,41 +856,39 @@ class Watchdog:
             message,
             f"{kind}:{page_id}:{key}",
         )
-        await self.notion.add_comment(
-            page_id,
-            self._text(
-                f"Watchdog email delivery recorded. [{marker(kind, key, 'sent')}]"
-            ),
-        )
 
     async def _process_sprint_end(
         self,
         sprint: dict[str, Any],
-        comments: list[dict[str, Any]],
         sprint_end: date,
         now: datetime,
         title: str,
+        state: PersistentState,
     ) -> None:
         page_id = sprint["id"]
         key = stable_key(page_id)
-        markers = marker_index(comments)
-        if (
-            ("sprint-end", key, "comment") not in markers
-            and sprint_end - now.date() == timedelta(days=1)
+        if sprint_end - now.date() == timedelta(days=1) and not state.has(
+            "sprint", "sprint-end", key, "comment"
         ):
             message = (
                 f"One day remains in “{title}”. Please create and assign tasks "
                 "for the next sprint."
             )
-            await self.notion.add_comment(
+            result = await self.notion.add_comment(
                 page_id,
-                self._text(f"{message} [{marker('sprint-end', key, 'comment')}]"),
+                self._text(message),
             )
-            comments = await self.notion.comments(page_id)
-            markers = marker_index(comments)
-        if (
-            ("sprint-end", key, "comment") in markers
-            and ("sprint-end", key, "sent") not in markers
+            state.mark(
+                "sprint",
+                "sprint-end",
+                key,
+                "comment",
+                parse_timestamp(result["created_time"])
+                if isinstance(result.get("created_time"), str)
+                else now,
+            )
+        if state.has("sprint", "sprint-end", key, "comment") and not state.has(
+            "sprint", "sprint-end", key, "sent"
         ):
             await self._send_email(
                 [self.manager_email],
@@ -780,13 +897,7 @@ class Watchdog:
                 f"next sprint.\n\n{sprint.get('url', '')}",
                 f"sprint-end:{page_id}",
             )
-            await self.notion.add_comment(
-                page_id,
-                self._text(
-                    "Watchdog email delivery recorded. "
-                    f"[{marker('sprint-end', key, 'sent')}]"
-                ),
-            )
+            state.mark("sprint", "sprint-end", key, "sent", now)
 
     async def _send_email(
         self, recipients: list[str], subject: str, message: str, event_key: str
@@ -808,6 +919,18 @@ class Watchdog:
                 "text": message,
             },
             idempotency_key=idempotency_key,
+        )
+
+    async def send_test_email(self) -> None:
+        await self._send_email(
+            [self.manager_email],
+            "Test email from the Notion sprint watchdog",
+            (
+                "This is a test email from the Notion sprint watchdog. "
+                "It confirms the configured Resend sender can deliver to "
+                "MY_EMAIL. No Notion tasks or comments were accessed or changed."
+            ),
+            f"test-email:{datetime.now(timezone.utc).isoformat()}",
         )
 
     async def _people(
@@ -861,29 +984,42 @@ class Default(WorkerEntrypoint):
         path = request.url.split("?", 1)[0].rstrip("/")
         if path.endswith("/health"):
             return Response("ok", status=200)
-        if path.endswith("/run") and request.method == "POST":
+        if path.endswith(("/run", "/test-email")):
+            if request.method != "POST":
+                return Response("POST required.", status=405)
             token = getattr(self.env, "NOTION_TOKEN", "")
             authorization = request.headers.get("authorization") or ""
             supplied = authorization.removeprefix("Bearer ").encode("utf-8")
-            expected = token.encode("utf-8")
-            if not token or not hmac.compare_digest(supplied, expected):
+            expected = token.encode("utf-8") if isinstance(token, str) else b""
+            if not expected or not hmac.compare_digest(supplied, expected):
                 return Response("Unauthorized", status=401)
             try:
-                result = await Watchdog(self.env).run()
+                watchdog = Watchdog(self.env)
+                if path.endswith("/test-email"):
+                    await watchdog.send_test_email()
+                    result = {"ok": True, "test_email_sent": True}
+                else:
+                    result = {"ok": True, **await watchdog.run()}
                 return Response(
-                    json.dumps({"ok": True, **result}),
+                    json.dumps(result),
                     headers={"Content-Type": "application/json"},
                 )
             except Exception as error:
-                print(json.dumps({"event": "manual_run_error", "error": str(error)}))
+                event = (
+                    "test_email_error"
+                    if path.endswith("/test-email")
+                    else "manual_run_error"
+                )
+                print(json.dumps({"event": event, "error": str(error)}))
                 return Response(
                     json.dumps({"ok": False, "error": str(error)}),
                     status=500,
                     headers={"Content-Type": "application/json"},
                 )
         return Response(
-            "POST /run to start a manual check; GET /health for status.",
-            status=404 if path.endswith("/run") else 405,
+            "POST /run to start a manual check, POST /test-email to send a test, "
+            "or GET /health for status.",
+            status=404,
         )
 
     async def scheduled(self, controller, env, ctx):

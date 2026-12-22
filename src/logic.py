@@ -126,7 +126,7 @@ def latest_valid_update(
     update_id = f"created:{created_time}"
     for comment in comments:
         text = rich_text_plain_text(comment.get("rich_text", [])).strip()
-        if "watchdog:" in text or len(text) < min_chars:
+        if not is_human_comment(comment) or len(text) < min_chars:
             continue
         comment_time = parse_timestamp(comment["created_time"])
         if comment_time > latest:
@@ -148,7 +148,10 @@ def escalation_due(
 
 
 def is_human_comment(comment: dict[str, Any]) -> bool:
-    if "watchdog:" in rich_text_plain_text(comment.get("rich_text", [])):
+    text = rich_text_plain_text(comment.get("rich_text", [])).lstrip().casefold()
+    if "watchdog:" in text or text.startswith("watchdog reminder:") or text.startswith(
+        "watchdog escalation:"
+    ):
         return False
     author = comment.get("created_by", {})
     return isinstance(author, dict) and author.get("type") != "bot"

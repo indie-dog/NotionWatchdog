@@ -71,6 +71,26 @@ class WatchdogLogicTests(unittest.TestCase):
         self.assertEqual(latest.isoformat(), "2026-12-22T10:00:00+00:00")
         self.assertEqual(short_human_comments(comments, 30), comments[:1])
 
+    def test_watchdog_notifications_do_not_reset_inactivity(self):
+        comment = {
+            "id": "watchdog-reminder",
+            "created_time": "2026-12-22T10:00:00Z",
+            "created_by": {"type": "person", "id": "integration-id"},
+            "rich_text": [
+                {
+                    "plain_text": (
+                        "Watchdog reminder: this task has had no detailed update "
+                        "for 48 hours. Please post a progress update."
+                    )
+                }
+            ],
+        }
+        latest, update_id = latest_valid_update(
+            [comment], "2026-12-20T00:00:00Z", 30
+        )
+        self.assertEqual(update_id, "created:2026-12-20T00:00:00Z")
+        self.assertEqual(latest.isoformat(), "2026-12-20T00:00:00+00:00")
+
     def test_watchdog_markers_can_be_recovered_from_comments(self):
         comments = [
             {

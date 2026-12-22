@@ -1,6 +1,6 @@
 # Notion Task and Sprint Watchdog
 
-A Python Worker that runs hourly, checks tasks linked to the single active sprint, and uses Notion page comments as its durable notification ledger. It needs no added Notion properties, KV, or D1. VADER is the sole direct runtime dependency for sentiment analysis.
+A Python Worker that runs hourly, checks tasks linked to the single active sprint, and stores notification deduplication and sentiment cursors in Cloudflare KV. It needs no added Notion properties, checkboxes, or external database. VADER is the sole direct runtime dependency for sentiment analysis.
 
 ## What it does
 
@@ -11,7 +11,7 @@ A Python Worker that runs hourly, checks tasks linked to the single active sprin
 - Sends the team leader a next-sprint planning email one calendar day before the sprint end date.
 - Scores new human comments with VADER plus a small robotics/engineering blocker lexicon; negative flags go only to the team leader's email, with no public mention.
 - Sends a daily progress digest at `DAILY_DIGEST_HOUR_UTC` (UTC), listing completed tasks, valid updates, attention events, stalled tasks, and the sprint snapshot.
-- Includes a task or sprint link in every email. Resend idempotency keys and comment markers make retries safe during normal hourly operation.
+- Includes a task or sprint link in every email. Resend idempotency keys and KV-backed event state prevent repeat alerts during normal hourly operation.
 
 ## Configure Notion
 
@@ -20,14 +20,14 @@ A Python Worker that runs hourly, checks tasks linked to the single active sprin
 3. Use a task database with a People owner property, a Status property, and a relation to the sprint database. The sprint database needs a Date property containing both the start and end dates.
 4. Configure the exact property names in `wrangler.toml`. `DONE_STATUSES` is a comma-separated list; `MIN_COMMENT_CHARS` must be a positive integer. `SENTIMENT_THRESHOLD` must be between -1 and 1, and `DAILY_DIGEST_HOUR_UTC` must be an hour from 0 to 23.
 5. Each database must expose exactly one readable data source. The integration must also be able to read the related sprint database.
-6. Notion's comments-list API returns unresolved comments only. Keep human update threads and watchdog marker comments unresolved; resolving them hides them from the API and can make an old task look inactive or cause a notification to be repeated.
+6. Notion's comments-list API returns unresolved comments only. Keep human update comments unresolved; resolving them hides them from the API and can make an old task look inactive. Existing watchdog marker comments should remain unresolved through the first run after migration so their delivery history can be imported into KV.
 7. Notion must expose each task owner/commenter's email to the integration (the Worker also tries the Notion user lookup endpoint). A notification fails explicitly if an email is unavailable.
 
 The sprint date property is treated as a date range. The Worker compares dates in UTC, matching the UTC cron trigger. A sprint without both a start and end date is not considered active. The daily digest runs at or after the configured UTC hour, retrying on a later hourly run if the send or its confirmation log failed.
 
 ## Configure secrets
 
-Install `uv` and Node.js, then run `uv sync --group dev`. Add secrets interactively; never put these values in `wrangler.toml` or commit them:
+Install `uv` and Node.js, then run `uv sync --group dev`. The deploy script securely prompts for and sets all seven secrets after its initial deployment. Never put secret values in `wrangler.toml` or commit them. To set or rotate a single secret manually after the Worker has been deployed:
 
 ```powershell
 uv run pywrangler secret put NOTION_TOKEN
@@ -46,9 +46,15 @@ For local development, create an untracked `.dev.vars` file with the same seven 
 ## Run and deploy
 
 ```powershell
-uv sync --group dev
+uv sync --locked --group dev
 uv run pywrangler dev
-uv run pywrangler deploy
+.\deploy.ps1
+```
+
+`deploy.ps1` checks for `uv` and Node.js, syncs the locked dependencies, prompts for all eight `[vars]` values (press Enter to keep each current value), runs the test suite and Wrangler config checks, and performs a deployment dry run. On a real deploy, it temporarily disables the cron trigger, deploys the Worker, securely prompts for all seven secrets, then restores the cron trigger and deploys the final version. Wrangler deploys a new version after each secret is set, but the cron remains disabled until all prompts finish. Pass `-DryRun` to run the checks without deploying or changing secrets:
+
+```powershell
+.\deploy.ps1 -DryRun
 ```
 
 The `0 * * * *` cron trigger runs at minute zero every hour. To manually run a check against a local or deployed Worker, make an authenticated POST using the Notion token as the bearer credential:
@@ -59,10 +65,20 @@ Invoke-WebRequest -Method POST `
   -Headers @{ Authorization = "Bearer <NOTION_TOKEN>" }
 ```
 
-`GET /health` is a read-only health check. `/run` is intentionally authenticated; do not expose an unauthenticated trigger that can send team emails.
+To test Resend without running the watchdog, send an authenticated request to `/test-email`. It sends exactly one example to the configured `MY_EMAIL` and does not access or modify Notion tasks or comments:
 
-## Comment-based state
+```powershell
+Invoke-WebRequest -Method POST `
+  -Uri http://localhost:8787/test-email `
+  -Headers @{ Authorization = "Bearer <NOTION_TOKEN>" }
+```
 
-Since the design disallows external state, the active Sprint page stores opaque sentiment-processing, daily-attention, and digest markers. These markers contain no comment text or sentiment score and do not tag anyone. Task reminder comments retain their existing delivery markers. Sentiment scans use the last successful hourly cursor, and each alert uses a stable Resend idempotency key.
+`GET /health` is a read-only health check. Both `/run` and `/test-email` require the `NOTION_TOKEN` bearer credential; do not expose unauthenticated email triggers. Avoid running `/run` at the same time as the scheduled trigger because KV is eventually consistent and does not provide atomic locks.
 
-The Notion comments endpoint only exposes unresolved comments. No new status columns, checkboxes, databases, or Cloudflare storage bindings are created.
+## KV-backed state
+
+`wrangler.toml` binds a KV namespace as `WATCHDOG_STATE`. Wrangler automatically provisions it on the first deploy and writes the namespace ID into the config; local development gets a persistent local namespace. To use an existing namespace instead, add its ID to the `[[kv_namespaces]]` block. No D1 database or Python KV package is required.
+
+The Worker stores one compact JSON state value per active sprint. It tracks the sentiment cursor and deduplication timestamps for short-comment nudges, inactivity reminders and escalations, sentiment emails, the sprint-end planning alert, and the daily digest. The value expires after 90 days without updates. Existing unresolved watchdog marker comments and daily digest confirmation lines are imported as a migration fallback so recorded alerts are not resent. New Notion comments are human-readable notifications, not the state ledger; the daily digest still leaves its requested confirmation comment on the Sprint page.
+
+KV updates are eventually consistent across Cloudflare locations. Resend idempotency keys reduce duplicate emails if a run is retried, but avoid overlapping manual and scheduled runs. The integration must continue to be able to read human comments and add comments to task and sprint pages.

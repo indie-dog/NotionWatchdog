@@ -1,8 +1,10 @@
 import asyncio
 from datetime import date, datetime, timezone
+import json
 import sys
 import types
 import unittest
+from unittest.mock import patch
 
 
 pyodide = types.ModuleType("pyodide")
@@ -18,7 +20,10 @@ workers = types.ModuleType("workers")
 
 
 class Response:
-    pass
+    def __init__(self, body, status=200, headers=None):
+        self.body = body
+        self.status = status
+        self.headers = headers or {}
 
 
 class WorkerEntrypoint:
@@ -45,13 +50,182 @@ class FakeNotion:
         return {"id": "marker-comment"}
 
 
+class FakeKV:
+    def __init__(self):
+        self.data = {}
+        self.options = {}
+
+    async def get(self, key):
+        return self.data.get(key)
+
+    async def put(self, key, value, options=None):
+        self.data[key] = value
+        self.options[key] = options or {}
+
+
 class EntryFeatureTests(unittest.TestCase):
+    def test_test_email_endpoint_requires_auth_and_sends_one_message(self):
+        sent = []
+
+        class FakeWatchdog:
+            async def send_test_email(self):
+                sent.append(True)
+
+            async def run(self):
+                raise AssertionError("test-email route must not run the watchdog")
+
+        worker = entry.Default()
+        worker.env = types.SimpleNamespace(NOTION_TOKEN="test-token")
+        unauthorized = types.SimpleNamespace(
+            url="https://example.test/test-email",
+            method="POST",
+            headers={"authorization": "Bearer wrong-token"},
+        )
+        authorized = types.SimpleNamespace(
+            url="https://example.test/test-email?source=manual",
+            method="POST",
+            headers={"authorization": "Bearer test-token"},
+        )
+
+        with patch.object(
+            entry, "Watchdog", return_value=FakeWatchdog()
+        ) as factory:
+            denied_response = asyncio.run(worker.fetch(unauthorized))
+            self.assertEqual(denied_response.status, 401)
+            factory.assert_not_called()
+
+            success_response = asyncio.run(worker.fetch(authorized))
+
+        self.assertEqual(success_response.status, 200)
+        self.assertEqual(
+            json.loads(success_response.body),
+            {"ok": True, "test_email_sent": True},
+        )
+        self.assertEqual(sent, [True])
+
+    def test_test_email_uses_manager_recipient_without_accessing_notion(self):
+        watchdog = entry.Watchdog.__new__(entry.Watchdog)
+        watchdog.manager_email = "manager@example.com"
+        emails = []
+
+        async def send_email(recipients, subject, message, event_key):
+            emails.append((recipients, subject, message, event_key))
+
+        watchdog._send_email = send_email
+        asyncio.run(watchdog.send_test_email())
+
+        self.assertEqual(emails[0][0], ["manager@example.com"])
+        self.assertEqual(
+            emails[0][1], "Test email from the Notion sprint watchdog"
+        )
+        self.assertIn("No Notion tasks or comments", emails[0][2])
+        self.assertTrue(emails[0][3].startswith("test-email:"))
+
+    def test_sprint_end_alert_is_deduplicated_in_kv(self):
+        watchdog = entry.Watchdog.__new__(entry.Watchdog)
+        watchdog.manager_email = "manager@example.com"
+        watchdog.notion = FakeNotion()
+        emails = []
+
+        async def send_email(recipients, subject, message, event_key):
+            emails.append((recipients, subject, message, event_key))
+
+        watchdog._send_email = send_email
+        now = datetime(2026, 12, 22, 10, tzinfo=timezone.utc)
+        state = entry.PersistentState(
+            FakeKV(), "sprint-key", {"version": 1, "cursor": None, "events": {}}
+        )
+        sprint = {
+            "id": "sprint-id",
+            "url": "https://notion.so/sprint",
+        }
+
+        asyncio.run(
+            watchdog._process_sprint_end(
+                sprint, date(2026, 12, 23), now, "Sprint 12", state
+            )
+        )
+        self.assertEqual(len(watchdog.notion.added_comments), 1)
+        self.assertEqual(emails[0][0], ["manager@example.com"])
+        self.assertIn("https://notion.so/sprint", emails[0][2])
+        asyncio.run(
+            watchdog._process_sprint_end(
+                sprint, date(2026, 12, 23), now, "Sprint 12", state
+            )
+        )
+        self.assertEqual(len(watchdog.notion.added_comments), 1)
+        self.assertEqual(len(emails), 1)
+
+    def test_inactivity_reminder_and_escalation_are_deduplicated_in_kv(self):
+        watchdog = entry.Watchdog.__new__(entry.Watchdog)
+        watchdog.owner_property = "Assignee"
+        watchdog.min_comment_chars = 30
+        watchdog.sentiment_threshold = -0.35
+        watchdog.manager_id = "manager-id"
+        watchdog.manager_email = "manager@example.com"
+        watchdog.user_cache = {}
+        watchdog.notion = FakeNotion()
+        emails = []
+
+        async def send_email(recipients, subject, message, event_key):
+            emails.append((recipients, subject, message, event_key))
+
+        watchdog._send_email = send_email
+        now = datetime(2026, 12, 22, 10, tzinfo=timezone.utc)
+        owner = {
+            "id": "owner-id",
+            "type": "person",
+            "name": "Owner",
+            "person": {"email": "owner@example.com"},
+        }
+        task = {
+            "id": "task-id",
+            "created_time": "2026-12-19T00:00:00Z",
+            "url": "https://notion.so/task",
+            "properties": {
+                "Name": {"type": "title", "title": [{"plain_text": "Drive train"}]},
+                "Assignee": {"type": "people", "people": [owner]},
+            },
+        }
+        state = entry.PersistentState(
+            FakeKV(), "sprint-key", {"version": 1, "cursor": None, "events": {}}
+        )
+
+        asyncio.run(
+            watchdog._process_task(task, now, now, [], state)
+        )
+        self.assertEqual(len(watchdog.notion.added_comments), 1)
+        self.assertEqual(emails[0][0], ["owner@example.com"])
+        self.assertIn("owner-id", repr(watchdog.notion.added_comments[0][1]))
+
+        escalation_time = now + entry.INACTIVITY
+        asyncio.run(
+            watchdog._process_task(
+                task, escalation_time, now, [], state
+            )
+        )
+        self.assertEqual(len(watchdog.notion.added_comments), 2)
+        self.assertEqual(
+            emails[1][0], ["owner@example.com", "manager@example.com"]
+        )
+        self.assertIn("manager-id", repr(watchdog.notion.added_comments[1][1]))
+        asyncio.run(
+            watchdog._process_task(
+                task, escalation_time, now, [], state
+            )
+        )
+        self.assertEqual(len(watchdog.notion.added_comments), 2)
+        self.assertEqual(len(emails), 2)
+
     def test_sentiment_alert_emails_manager_without_task_mention(self):
         watchdog = entry.Watchdog.__new__(entry.Watchdog)
         watchdog.sentiment_threshold = -0.35
         watchdog.manager_email = "manager@example.com"
         watchdog.user_cache = {}
         watchdog.notion = FakeNotion()
+        state = entry.PersistentState(
+            FakeKV(), "sprint-key", {"version": 1, "cursor": None, "events": {}}
+        )
         emails = []
 
         async def send_email(recipients, subject, message, event_key):
@@ -75,18 +249,15 @@ class EntryFeatureTests(unittest.TestCase):
             "id": "old-comment",
             "created_time": "2026-12-22T08:30:00Z",
         }
-        markers = {}
-
         sent = asyncio.run(
             watchdog._process_sentiment_comments(
                 [old_comment, comment],
                 "task-id",
                 "Drive train",
                 "https://notion.so/task",
-                "sprint-id",
                 now,
                 datetime(2026, 12, 22, 9, tzinfo=timezone.utc),
-                markers,
+                state,
             )
         )
 
@@ -95,21 +266,16 @@ class EntryFeatureTests(unittest.TestCase):
         self.assertIn("Alex", emails[0][2])
         self.assertIn("NOT working", emails[0][2])
         self.assertIn("https://notion.so/task", emails[0][2])
-        self.assertEqual(len(watchdog.notion.added_comments), 2)
-        self.assertTrue(
-            all(page_id == "sprint-id" for page_id, _ in watchdog.notion.added_comments)
-        )
-        self.assertFalse(any("mention" in repr(text) for _, text in watchdog.notion.added_comments))
+        self.assertEqual(watchdog.notion.added_comments, [])
         sent_again = asyncio.run(
             watchdog._process_sentiment_comments(
                 [comment],
                 "task-id",
                 "Drive train",
                 "https://notion.so/task",
-                "sprint-id",
                 now,
                 datetime(2026, 12, 9, 9, tzinfo=timezone.utc),
-                markers,
+                state,
             )
         )
         self.assertEqual(sent_again, 0)
@@ -120,6 +286,10 @@ class EntryFeatureTests(unittest.TestCase):
         watchdog.manager_email = "manager@example.com"
         watchdog.min_comment_chars = 30
         watchdog.notion = FakeNotion()
+        kv = FakeKV()
+        state = entry.PersistentState(
+            kv, "sprint-key", {"version": 1, "cursor": None, "events": {}}
+        )
         emails = []
 
         async def send_email(recipients, subject, message, event_key):
@@ -153,24 +323,27 @@ class EntryFeatureTests(unittest.TestCase):
             "last_edited_time": "2026-12-20T00:00:00Z",
             "properties": {"Name": {"type": "title", "title": [{"plain_text": "Drive train"}]}},
         }
-        day_attention = (
+        task_scope = f"task:{stalled['id']}"
+        state.mark(task_scope, "short", "source-id", "comment", now)
+        state.mark(
+            "sprint",
             "sentiment-day",
             stable_key(f"{stalled['id']}:{now.date().isoformat()}"),
             "sent",
+            now,
         )
 
         sent = asyncio.run(
             watchdog._send_daily_digest(
                 {"id": "sprint-id"},
                 date(2026, 12, 23),
-                [],
-                {day_attention: {"id": "sentiment-marker"}},
                 [
                     (completed, [valid_update], True),
                     (stalled, [short_nudge], False),
                 ],
                 now,
                 "Sprint 12",
+                state,
             )
         )
 
@@ -186,30 +359,87 @@ class EntryFeatureTests(unittest.TestCase):
         self.assertIn("Done: 1 | In Progress: 1", message)
         self.assertIn("Days remaining: 1", message)
         self.assertIn("Daily digest sent: 2026-12-22", watchdog.notion.added_comments[0][1][0]["text"]["content"])
-        already_sent = {
-            "created_time": now.isoformat(),
-            "rich_text": [
-                {
-                    "plain_text": f"[{marker('digest', '2026-12-22', 'sent')}]"
-                }
-            ],
-        }
         sent_again = asyncio.run(
             watchdog._send_daily_digest(
                 {"id": "sprint-id"},
                 date(2026, 12, 23),
-                [already_sent],
-                {day_attention: {"id": "sentiment-marker"}},
                 [
                     (completed, [valid_update], True),
                     (stalled, [short_nudge], False),
                 ],
                 now,
                 "Sprint 12",
+                state,
             )
         )
         self.assertFalse(sent_again)
         self.assertEqual(len(emails), 1)
+
+    def test_kv_state_persists_events_and_imports_legacy_markers_once(self):
+        kv = FakeKV()
+        state = entry.PersistentState(
+            kv, "sprint-key", {"version": 1, "cursor": None, "events": {}}
+        )
+        legacy_comment = {
+            "created_time": "2026-12-20T12:00:00Z",
+            "rich_text": [
+                {
+                    "plain_text": (
+                        f"[{marker('stage1', 'cycle123', 'comment')}] "
+                        f"[{marker('stage1', 'cycle123', 'sent')}]"
+                    )
+                }
+            ],
+        }
+
+        state.import_comments("task:task-id", [legacy_comment])
+        state.import_comments("task:task-id", [legacy_comment])
+        state.import_comments(
+            "sprint",
+            [
+                {
+                    "created_time": "2026-12-20T13:00:00Z",
+                    "rich_text": [
+                        {"plain_text": "Daily digest sent: 2026-12-20"}
+                    ],
+                }
+            ],
+        )
+        asyncio.run(state.save())
+
+        loaded = asyncio.run(entry.PersistentState.load(kv, "sprint-key"))
+        self.assertTrue(loaded.has("task:task-id", "stage1", "cycle123", "comment"))
+        self.assertTrue(loaded.has("task:task-id", "stage1", "cycle123", "sent"))
+        self.assertTrue(loaded.has("sprint", "digest", "2026-12-20", "sent"))
+        self.assertEqual(
+            loaded.event_time("task:task-id", "stage1", "cycle123", "comment"),
+            datetime(2026, 12, 20, 12, tzinfo=timezone.utc),
+        )
+        self.assertEqual(kv.options["sprint-key"]["expirationTtl"], 90 * 24 * 60 * 60)
+
+    def test_legacy_sentiment_cursor_migrates_to_kv(self):
+        state = entry.PersistentState(
+            FakeKV(), "sprint-key", {"version": 1, "cursor": None, "events": {}}
+        )
+        cursor_ms = str(int(datetime(2026, 12, 22, 9, tzinfo=timezone.utc).timestamp() * 1000))
+        state.import_comments(
+            "sprint",
+            [
+                {
+                    "created_time": "2026-12-22T09:00:00Z",
+                    "rich_text": [
+                        {
+                            "plain_text": (
+                                f"[{marker('sentiment-cursor', cursor_ms, 'sent')}]"
+                            )
+                        }
+                    ],
+                }
+            ],
+        )
+        self.assertEqual(
+            state.data["cursor"], "2026-12-22T09:00:00+00:00"
+        )
 
 
 if __name__ == "__main__":
