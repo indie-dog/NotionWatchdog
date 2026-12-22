@@ -1159,6 +1159,93 @@ class Default(WorkerEntrypoint):
         path = request.url.split("?", 1)[0].rstrip("/")
         if path.endswith("/health"):
             return Response("ok", status=200)
+        if path.endswith("/webhook"):
+            if request.method != "POST":
+                return Response("POST required.", status=405)
+            raw_body = await request.text()
+            try:
+                payload = json.loads(raw_body) if raw_body else {}
+            except json.JSONDecodeError:
+                return Response(
+                    json.dumps({"ok": False, "error": "Invalid JSON."}),
+                    status=400,
+                    headers={"Content-Type": "application/json"},
+                )
+
+            verification_token = payload.get("verification_token")
+            if isinstance(verification_token, str) and verification_token:
+                return Response(
+                    json.dumps({"ok": True, "verification_token": verification_token}),
+                    headers={"Content-Type": "application/json"},
+                )
+
+            token = getattr(
+                self.env, "NOTION_WEBHOOK_VERIFICATION_TOKEN", ""
+            )
+            if not isinstance(token, str) or not token:
+                return Response(
+                    json.dumps({"ok": False, "error": "Webhook verification token is not configured."}),
+                    status=503,
+                    headers={"Content-Type": "application/json"},
+                )
+
+            signature = request.headers.get("x-notion-signature") or ""
+            calculated = "sha256=" + hmac.new(
+                token.encode("utf-8"),
+                raw_body.encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            if not hmac.compare_digest(signature, calculated):
+                return Response(
+                    json.dumps({"ok": False, "error": "Invalid webhook signature."}),
+                    status=401,
+                    headers={"Content-Type": "application/json"},
+                )
+
+            event_type = payload.get("type")
+            if event_type not in (
+                "comment.created",
+                "page.discussion.comment.created",
+            ):
+                return Response(
+                    json.dumps({"ok": True, "ignored": True}),
+                    headers={"Content-Type": "application/json"},
+                )
+
+            try:
+                watchdog = Watchdog(self.env)
+                result = await watchdog.run(
+                    sentiment_since=datetime.now(timezone.utc)
+                    - timedelta(minutes=5)
+                )
+                print(
+                    json.dumps(
+                        {
+                            "event": "notion_webhook_processed",
+                            "type": event_type,
+                            **result,
+                        }
+                    )
+                )
+                return Response(
+                    json.dumps({"ok": True, **result}),
+                    headers={"Content-Type": "application/json"},
+                )
+            except Exception as error:
+                print(
+                    json.dumps(
+                        {
+                            "event": "notion_webhook_error",
+                            "type": event_type,
+                            "error": str(error),
+                        }
+                    )
+                )
+                return Response(
+                    json.dumps({"ok": False, "error": str(error)}),
+                    status=500,
+                    headers={"Content-Type": "application/json"},
+                )
         if path.endswith(("/run", "/test-email")):
             if request.method != "POST":
                 return Response("POST required.", status=405)

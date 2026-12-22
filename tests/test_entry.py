@@ -4,6 +4,8 @@ import json
 import sys
 import types
 import unittest
+import hashlib
+import hmac
 from unittest.mock import patch
 
 
@@ -64,6 +66,64 @@ class FakeKV:
 
 
 class EntryFeatureTests(unittest.TestCase):
+    def test_notion_webhook_verification_and_comment_event(self):
+        worker = entry.Default()
+        worker.env = types.SimpleNamespace(
+            NOTION_WEBHOOK_VERIFICATION_TOKEN="webhook-secret",
+        )
+
+        class WebhookRequest:
+            method = "POST"
+            url = "https://example.test/webhook"
+            headers = {}
+
+            def __init__(self, body):
+                self.body = body
+
+            async def text(self):
+                return self.body
+
+        verification = asyncio.run(
+            worker.fetch(
+                WebhookRequest(
+                    json.dumps({"verification_token": "one-time-token"})
+                )
+            )
+        )
+        self.assertEqual(verification.status, 200)
+        self.assertIn("one-time-token", verification.body)
+
+        body = json.dumps(
+            {"type": "comment.created", "entity": {"id": "comment-id"}}
+        )
+        signature = "sha256=" + hmac.new(
+            b"webhook-secret",
+            body.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+        class SignedWebhookRequest(WebhookRequest):
+            headers = {"x-notion-signature": signature}
+
+        class FakeWatchdog:
+            def __init__(self, env):
+                self.env = env
+
+            async def run(self, now=None, sentiment_since=None):
+                self.seen_since = sentiment_since
+                return {"tasks": 1}
+
+        with patch.object(entry, "Watchdog", new=FakeWatchdog):
+            event_response = asyncio.run(
+                worker.fetch(SignedWebhookRequest(body))
+            )
+
+        self.assertEqual(event_response.status, 200)
+        self.assertEqual(
+            json.loads(event_response.body),
+            {"ok": True, "tasks": 1},
+        )
+
     def test_http_errors_include_provider_validation_message(self):
         class FakeHttpResponse:
             status = 422

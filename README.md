@@ -49,7 +49,7 @@ The sprint date property is treated as a date range. The Worker compares dates i
 
 ## Configure secrets
 
-Install `uv` and Node.js, then run `uv sync --group dev`. The deploy script securely prompts for and sets all seven secrets after its initial deployment. Never put secret values in `wrangler.toml` or commit them. To set or rotate a single secret manually after the Worker has been deployed:
+Install `uv` and Node.js, then run `uv sync --group dev`. The deploy script securely prompts for and sets all eight secrets after its initial deployment. Never put secret values in `wrangler.toml` or commit them. To set or rotate a single secret manually after the Worker has been deployed:
 
 ```powershell
 uv run pywrangler secret put NOTION_TOKEN
@@ -59,11 +59,12 @@ uv run pywrangler secret put RESEND_API_KEY
 uv run pywrangler secret put MY_NOTION_USER_ID
 uv run pywrangler secret put MY_EMAIL
 uv run pywrangler secret put FROM_EMAIL
+uv run pywrangler secret put NOTION_WEBHOOK_VERIFICATION_TOKEN
 ```
 
-`FROM_EMAIL` must be a sender identity verified with Resend. `MY_NOTION_USER_ID` is the tean leader's Notion user ID. All seven credentials/configuration values above are Cloudflare Worker secrets; the property names and thresholds are non-secret `[vars]`.
+`FROM_EMAIL` must be a sender identity verified with Resend. `MY_NOTION_USER_ID` is the team leader's Notion user ID. All eight credentials/configuration values above are Cloudflare Worker secrets; the property names and thresholds are non-secret `[vars]`.
 
-For local development, create an untracked `.dev.vars` file with the same seven key/value pairs. It is ignored by `.gitignore`.
+For local development, create an untracked `.dev.vars` file with the same eight key/value pairs. It is ignored by `.gitignore`.
 
 ## Run and deploy
 
@@ -73,7 +74,7 @@ uv run pywrangler dev
 .\deploy.ps1
 ```
 
-`deploy.ps1` checks for `uv` and Node.js, syncs the locked dependencies, prompts for all eight `[vars]` values (press Enter to keep each current value), runs the test suite and Wrangler config checks, and performs a deployment dry run. On a real deploy, it temporarily disables the cron trigger, deploys the Worker, securely prompts for all seven secrets, then restores the cron trigger and deploys the final version. Wrangler deploys a new version after each secret is set, but the cron remains disabled until all prompts finish. Pass `-DryRun` to run the checks without deploying or changing secrets:
+`deploy.ps1` checks for `uv` and Node.js, syncs the locked dependencies, prompts for all eight `[vars]` values (press Enter to keep each current value), runs the test suite and Wrangler config checks, and performs a deployment dry run. On a real deploy, it temporarily disables the cron trigger, deploys the Worker, securely prompts for all eight secrets, then restores the cron trigger and deploys the final version. Wrangler deploys a new version after each secret is set, but the cron remains disabled until all prompts finish. Pass `-DryRun` to run the checks without deploying or changing secrets:
 
 ```powershell
 .\deploy.ps1 -DryRun
@@ -96,6 +97,87 @@ Invoke-WebRequest -Method POST `
 ```
 
 `GET /health` is a read-only health check. Both `/run` and `/test-email` require the `NOTION_TOKEN` bearer credential; do not expose unauthenticated email triggers. Avoid running `/run` at the same time as the scheduled trigger because KV is eventually consistent and does not provide atomic locks.
+
+## Immediate Notion comment webhooks
+
+The Worker exposes `POST /webhook` for near-real-time comment updates. The existing hourly cron remains enabled as a fallback for inactivity reminders and other scheduled checks.
+
+### 1. Deploy a publicly reachable Worker
+
+Run `.\deploy.ps1` or deploy manually. The public endpoint is:
+
+```text
+https://<your-worker-name>.<your-workers-subdomain>.workers.dev/webhook
+```
+
+If the Worker uses a custom domain, use `https://<your-domain>/webhook` instead. The URL must use HTTPS and must remain public because Notion will send it events directly.
+
+Confirm the endpoint is live before creating the subscription:
+
+```powershell
+Invoke-WebRequest -Method GET -Uri https://<your-worker-domain>/health
+```
+
+This is a read-only health check and should return `ok`.
+
+### 2. Configure the Notion connection
+
+1. Open the Notion developer connection settings.
+2. Select the internal connection that uses `NOTION_TOKEN`.
+3. Confirm that the connection has **Read comments** and **Insert comments** capabilities.
+4. Share the task and sprint databases and their task pages with the connection.
+5. Open the connection's **Webhooks** tab.
+6. Select **Comment created** events such as `comment.created` or `page.discussion.comment.created`. Do not select comment deletion or unrelated page events unless they are needed later.
+7. Enter the deployed `/webhook` URL exactly as shown above.
+
+The webhook URL cannot be changed after verification. Delete and recreate the subscription if the URL needs to change.
+
+### 3. Verify the subscription
+
+When Notion creates the subscription, it sends a one-time payload containing `verification_token` to `/webhook`. The Worker deliberately accepts this payload without requiring an event signature.
+
+1. Create the subscription in Notion.
+2. Copy the `verification_token` received in the webhook verification request.
+3. Paste it into the Notion **Verify subscription** dialog and complete verification.
+4. Store the same token as a Worker secret:
+
+```powershell
+uv run pywrangler secret put NOTION_WEBHOOK_VERIFICATION_TOKEN
+```
+
+Do not expose or commit this token. It is used to validate `X-Notion-Signature` on later event deliveries. Rotating the token requires updating the Worker secret and recreating or reconfiguring the webhook subscription according to Notion's verification process.
+
+### 4. Verify event deliveries
+
+Add a normal comment to a shared task page. The connection should deliver a signed `comment.created` event within about a minute, and the Worker will run immediately.
+
+The webhook returns:
+
+- `200` with `{"ok":true,...}` for a processed comment event.
+- `200` with `{"ok":true,"ignored":true}` for an unrelated event type.
+- `400` for invalid JSON.
+- `401` for an invalid or missing `X-Notion-Signature`.
+- `503` if `NOTION_WEBHOOK_VERIFICATION_TOKEN` is missing.
+- `500` if processing the comment fails.
+
+No signature is generated by the Notion verification request itself. The Worker only validates signatures after the verification token secret is configured.
+
+### 5. Test and monitor
+
+Use the Worker log tail:
+
+```powershell
+uv run pywrangler tail
+```
+
+Look for `notion_webhook_processed` after a valid comment event. A processing error appears as `notion_webhook_error`. Invalid signatures, missing configuration, or other setup problems should result in HTTP status errors visible in Wrangler logs and/or the Notion webhook delivery history.
+
+### Delivery behavior
+
+- Comment webhooks trigger the immediate Watchdog run for update commands and recent human sentiment comments.
+- The initial watcher still polls during the hourly cron and therefore remains the recovery mechanism for missed or retried deliveries.
+- KV deduplication prevents duplicate emails and comment confirmations when webhook and cron runs overlap.
+- Notion may retry failed deliveries; repeated event delivery is safe because command and notification actions are deduplicated by comment ID.
 
 ## KV-backed state
 
