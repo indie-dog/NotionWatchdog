@@ -1159,6 +1159,49 @@ class Default(WorkerEntrypoint):
         path = request.url.split("?", 1)[0].rstrip("/")
         if path.endswith("/health"):
             return Response("ok", status=200)
+        if path.endswith("/webhook/verification-token"):
+            if request.method != "GET":
+                return Response("GET required.", status=405)
+            configured_token = getattr(self.env, "NOTION_TOKEN", "")
+            authorization = request.headers.get("authorization") or ""
+            authorization_parts = authorization.split(None, 1)
+            supplied = (
+                authorization_parts[1].strip().encode("utf-8")
+                if len(authorization_parts) == 2
+                and authorization_parts[0].casefold() == "bearer"
+                else b""
+            )
+            expected = (
+                configured_token.encode("utf-8")
+                if isinstance(configured_token, str)
+                else b""
+            )
+            if not expected or not hmac.compare_digest(supplied, expected):
+                return Response("Unauthorized", status=401)
+
+            storage = getattr(self.env, "WATCHDOG_STATE", None)
+            if storage is None:
+                return Response(
+                    json.dumps({"ok": False, "error": "Webhook token storage is unavailable."}),
+                    status=503,
+                    headers={"Content-Type": "application/json"},
+                )
+            storage_key = "notion-watchdog:webhook-verification-token"
+            verification_token = await storage.get(storage_key)
+            if not isinstance(verification_token, str):
+                return Response(
+                    json.dumps({"ok": False, "error": "No pending webhook verification token."}),
+                    status=404,
+                    headers={"Content-Type": "application/json"},
+                )
+            await storage.delete(storage_key)
+            return Response(
+                json.dumps({"ok": True, "verification_token": verification_token}),
+                headers={
+                    "Content-Type": "application/json",
+                    "Cache-Control": "no-store",
+                },
+            )
         if path.endswith("/webhook"):
             if request.method != "POST":
                 return Response("POST required.", status=405)
@@ -1174,9 +1217,33 @@ class Default(WorkerEntrypoint):
 
             verification_token = payload.get("verification_token")
             if isinstance(verification_token, str) and verification_token:
+                if len(verification_token) > 1024:
+                    return Response(
+                        json.dumps({"ok": False, "error": "Invalid verification token."}),
+                        status=400,
+                        headers={"Content-Type": "application/json"},
+                    )
+                storage = getattr(self.env, "WATCHDOG_STATE", None)
+                if storage is None:
+                    return Response(
+                        json.dumps({"ok": False, "error": "Webhook token storage is unavailable."}),
+                        status=503,
+                        headers={"Content-Type": "application/json"},
+                    )
+                storage_key = "notion-watchdog:webhook-verification-token"
+                existing_token = await storage.get(storage_key)
+                if existing_token is None:
+                    await storage.put(
+                        storage_key,
+                        verification_token,
+                        {"expirationTtl": 15 * 60},
+                    )
                 return Response(
-                    json.dumps({"ok": True, "verification_token": verification_token}),
-                    headers={"Content-Type": "application/json"},
+                    json.dumps({"ok": True}),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Cache-Control": "no-store",
+                    },
                 )
 
             token = getattr(

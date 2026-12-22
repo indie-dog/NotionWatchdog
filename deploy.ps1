@@ -181,8 +181,7 @@ try {
             "RESEND_API_KEY",
             "MY_NOTION_USER_ID",
             "MY_EMAIL",
-            "FROM_EMAIL",
-            "NOTION_WEBHOOK_VERIFICATION_TOKEN"
+            "FROM_EMAIL"
         )) {
             Invoke-Checked "Set Worker secret $secretName" {
                 uv run pywrangler secret put $secretName

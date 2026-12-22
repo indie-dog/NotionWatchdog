@@ -49,7 +49,7 @@ The sprint date property is treated as a date range. The Worker compares dates i
 
 ## Configure secrets
 
-Install `uv` and Node.js, then run `uv sync --group dev`. The deploy script securely prompts for and sets all eight secrets after its initial deployment. Never put secret values in `wrangler.toml` or commit them. To set or rotate a single secret manually after the Worker has been deployed:
+Install `uv` and Node.js, then run `uv sync --group dev`. The deploy script securely prompts for and sets the seven required application secrets after its initial deployment. The webhook verification secret is created later during webhook setup. Never put secret values in `wrangler.toml` or commit them. To set or rotate a single secret manually after the Worker has been deployed:
 
 ```powershell
 uv run pywrangler secret put NOTION_TOKEN
@@ -59,12 +59,11 @@ uv run pywrangler secret put RESEND_API_KEY
 uv run pywrangler secret put MY_NOTION_USER_ID
 uv run pywrangler secret put MY_EMAIL
 uv run pywrangler secret put FROM_EMAIL
-uv run pywrangler secret put NOTION_WEBHOOK_VERIFICATION_TOKEN
 ```
 
-`FROM_EMAIL` must be a sender identity verified with Resend. `MY_NOTION_USER_ID` is the team leader's Notion user ID. All eight credentials/configuration values above are Cloudflare Worker secrets; the property names and thresholds are non-secret `[vars]`.
+`FROM_EMAIL` must be a sender identity verified with Resend. `MY_NOTION_USER_ID` is the team leader's Notion user ID. These seven credentials are Cloudflare Worker secrets; the property names and thresholds are non-secret `[vars]`. Set `NOTION_WEBHOOK_VERIFICATION_TOKEN` as described in the webhook setup below, after retrieving it from the Worker.
 
-For local development, create an untracked `.dev.vars` file with the same eight key/value pairs. It is ignored by `.gitignore`.
+For local development, create an untracked `.dev.vars` file with the seven required application secrets. Add `NOTION_WEBHOOK_VERIFICATION_TOKEN` after completing webhook verification. The file is ignored by `.gitignore`.
 
 ## Run and deploy
 
@@ -74,7 +73,7 @@ uv run pywrangler dev
 .\deploy.ps1
 ```
 
-`deploy.ps1` checks for `uv` and Node.js, syncs the locked dependencies, prompts for all eight `[vars]` values (press Enter to keep each current value), runs the test suite and Wrangler config checks, and performs a deployment dry run. On a real deploy, it temporarily disables the cron trigger, deploys the Worker, securely prompts for all eight secrets, then restores the cron trigger and deploys the final version. Wrangler deploys a new version after each secret is set, but the cron remains disabled until all prompts finish. Pass `-DryRun` to run the checks without deploying or changing secrets:
+`deploy.ps1` checks for `uv` and Node.js, syncs the locked dependencies, prompts for all eight `[vars]` values (press Enter to keep each current value), runs the test suite and Wrangler config checks, and performs a deployment dry run. On a real deploy, it temporarily disables the cron trigger, deploys the Worker, securely prompts for the seven required application secrets, then restores the cron trigger and deploys the final version. Wrangler deploys a new version after each secret is set, but the cron remains disabled until all prompts finish. Pass `-DryRun` to run the checks without deploying or changing secrets:
 
 ```powershell
 .\deploy.ps1 -DryRun
@@ -134,18 +133,29 @@ The webhook URL cannot be changed after verification. Delete and recreate the su
 
 ### 3. Verify the subscription
 
-When Notion creates the subscription, it sends a one-time payload containing `verification_token` to `/webhook`. The Worker deliberately accepts this payload without requiring an event signature.
+When Notion creates the subscription, it sends a one-time payload containing `verification_token` to `/webhook`. The Worker stores this token briefly in `WATCHDOG_STATE` and returns success without echoing or logging the secret. Retrieve it through the authenticated one-time endpoint:
 
 1. Create the subscription in Notion.
-2. Copy the `verification_token` received in the webhook verification request.
-3. Paste it into the Notion **Verify subscription** dialog and complete verification.
-4. Store the same token as a Worker secret:
+2. Before completing verification, request the token using your existing `NOTION_TOKEN`:
+
+```powershell
+$headers = @{ Authorization = "Bearer <NOTION_TOKEN>" }
+$verification = Invoke-RestMethod `
+  -Method GET `
+  -Uri https://<your-worker-domain>/webhook/verification-token `
+  -Headers $headers
+$verification.verification_token
+```
+
+The endpoint returns the token and deletes it from KV. The pending token expires if not retrieved within 15 minutes. Keep the token private.
+
+3. Store the returned value as a Worker secret:
 
 ```powershell
 uv run pywrangler secret put NOTION_WEBHOOK_VERIFICATION_TOKEN
 ```
 
-Do not expose or commit this token. It is used to validate `X-Notion-Signature` on later event deliveries. Rotating the token requires updating the Worker secret and recreating or reconfiguring the webhook subscription according to Notion's verification process.
+When prompted, paste the token retrieved above. Then paste the same value into Notion's **Verify subscription** dialog and complete verification. Do not expose or commit this token. It is used to validate `X-Notion-Signature` on later event deliveries. Rotating the token requires updating the Worker secret and recreating or reconfiguring the webhook subscription according to Notion's verification process.
 
 ### 4. Verify event deliveries
 

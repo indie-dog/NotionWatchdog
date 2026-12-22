@@ -64,12 +64,17 @@ class FakeKV:
         self.data[key] = value
         self.options[key] = options or {}
 
+    async def delete(self, key):
+        self.data.pop(key, None)
+
 
 class EntryFeatureTests(unittest.TestCase):
     def test_notion_webhook_verification_and_comment_event(self):
         worker = entry.Default()
         worker.env = types.SimpleNamespace(
+            NOTION_TOKEN="notion-secret",
             NOTION_WEBHOOK_VERIFICATION_TOKEN="webhook-secret",
+            WATCHDOG_STATE=FakeKV(),
         )
 
         class WebhookRequest:
@@ -91,7 +96,11 @@ class EntryFeatureTests(unittest.TestCase):
             )
         )
         self.assertEqual(verification.status, 200)
-        self.assertIn("one-time-token", verification.body)
+        self.assertNotIn("one-time-token", verification.body)
+        self.assertEqual(
+            worker.env.WATCHDOG_STATE.data["notion-watchdog:webhook-verification-token"],
+            "one-time-token",
+        )
 
         body = json.dumps(
             {"type": "comment.created", "entity": {"id": "comment-id"}}
@@ -123,6 +132,37 @@ class EntryFeatureTests(unittest.TestCase):
             json.loads(event_response.body),
             {"ok": True, "tasks": 1},
         )
+
+    def test_webhook_verification_token_requires_auth_and_is_deleted_after_read(self):
+        worker = entry.Default()
+        worker.env = types.SimpleNamespace(
+            NOTION_TOKEN="notion-secret",
+            WATCHDOG_STATE=FakeKV(),
+        )
+        key = "notion-watchdog:webhook-verification-token"
+        worker.env.WATCHDOG_STATE.data[key] = "one-time-token"
+
+        class RetrievalRequest:
+            method = "GET"
+            url = "https://example.test/webhook/verification-token"
+            headers = {}
+
+        unauthorized = asyncio.run(worker.fetch(RetrievalRequest()))
+        self.assertEqual(unauthorized.status, 401)
+
+        class AuthorizedRetrievalRequest(RetrievalRequest):
+            headers = {"authorization": "Bearer notion-secret"}
+
+        retrieved = asyncio.run(worker.fetch(AuthorizedRetrievalRequest()))
+        self.assertEqual(retrieved.status, 200)
+        self.assertEqual(
+            json.loads(retrieved.body),
+            {"ok": True, "verification_token": "one-time-token"},
+        )
+        self.assertNotIn(key, worker.env.WATCHDOG_STATE.data)
+
+        missing = asyncio.run(worker.fetch(AuthorizedRetrievalRequest()))
+        self.assertEqual(missing.status, 404)
 
     def test_http_errors_include_provider_validation_message(self):
         class FakeHttpResponse:
