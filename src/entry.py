@@ -1190,7 +1190,16 @@ class Default(WorkerEntrypoint):
             verification_token = await storage.get(storage_key)
             if not isinstance(verification_token, str):
                 return Response(
-                    json.dumps({"ok": False, "error": "No pending webhook verification token."}),
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "error": (
+                                "No pending webhook verification token. "
+                                "Resend the verification request from Notion, "
+                                "wait briefly for KV replication, then retry."
+                            ),
+                        }
+                    ),
                     status=404,
                     headers={"Content-Type": "application/json"},
                 )
@@ -1238,6 +1247,14 @@ class Default(WorkerEntrypoint):
                         verification_token,
                         {"expirationTtl": 15 * 60},
                     )
+                print(
+                    json.dumps(
+                        {
+                            "event": "notion_webhook_verification_received",
+                            "token_stored": existing_token is None,
+                        }
+                    )
+                )
                 return Response(
                     json.dumps({"ok": True}),
                     headers={

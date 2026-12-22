@@ -147,7 +147,7 @@ $verification = Invoke-RestMethod `
 $verification.verification_token
 ```
 
-The endpoint returns the token and deletes it from KV. The pending token expires if not retrieved within 15 minutes. Keep the token private.
+The endpoint returns the token and deletes it from KV. The pending token expires if not retrieved within 15 minutes. KV can take a short time to replicate between Cloudflare locations, so if retrieval says no token is pending, wait briefly and retry.
 
 3. Store the returned value as a Worker secret:
 
@@ -181,6 +181,8 @@ uv run pywrangler tail
 ```
 
 Look for `notion_webhook_processed` after a valid comment event. A processing error appears as `notion_webhook_error`. Invalid signatures, missing configuration, or other setup problems should result in HTTP status errors visible in Wrangler logs and/or the Notion webhook delivery history.
+
+During setup, run `uv run pywrangler tail` before clicking **Resend token** in Notion. A successful verification callback logs `notion_webhook_verification_received` without logging the token. If this event does not appear, confirm the subscription's URL is exactly the deployed `/webhook` endpoint and resend the token. After the log appears, wait briefly for KV replication and retry the authenticated retrieval request. Retrieve within 15 minutes.
 
 ### Delivery behavior
 

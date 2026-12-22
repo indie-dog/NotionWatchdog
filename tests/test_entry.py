@@ -6,6 +6,8 @@ import types
 import unittest
 import hashlib
 import hmac
+import io
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 
@@ -88,15 +90,19 @@ class EntryFeatureTests(unittest.TestCase):
             async def text(self):
                 return self.body
 
-        verification = asyncio.run(
-            worker.fetch(
-                WebhookRequest(
-                    json.dumps({"verification_token": "one-time-token"})
+        verification_log = io.StringIO()
+        with redirect_stdout(verification_log):
+            verification = asyncio.run(
+                worker.fetch(
+                    WebhookRequest(
+                        json.dumps({"verification_token": "one-time-token"})
+                    )
                 )
             )
-        )
         self.assertEqual(verification.status, 200)
         self.assertNotIn("one-time-token", verification.body)
+        self.assertIn("notion_webhook_verification_received", verification_log.getvalue())
+        self.assertNotIn("one-time-token", verification_log.getvalue())
         self.assertEqual(
             worker.env.WATCHDOG_STATE.data["notion-watchdog:webhook-verification-token"],
             "one-time-token",
