@@ -64,6 +64,37 @@ class FakeKV:
 
 
 class EntryFeatureTests(unittest.TestCase):
+    def test_http_errors_include_provider_validation_message(self):
+        class FakeHttpResponse:
+            status = 422
+            headers = {}
+
+            async def text(self):
+                return json.dumps(
+                    {
+                        "name": "validation_error",
+                        "message": "The sender address is not verified.",
+                    }
+                )
+
+        async def fake_pyfetch(*args, **kwargs):
+            return FakeHttpResponse()
+
+        with patch.object(entry, "pyfetch", new=fake_pyfetch):
+            with self.assertRaisesRegex(
+                entry.WatchdogError,
+                "HTTP 422 from api.resend.com \\(validation_error\\): "
+                "The sender address is not verified",
+            ):
+                asyncio.run(
+                    entry.JsonHttpClient().request(
+                        "https://api.resend.com/emails",
+                        {},
+                        method="POST",
+                        payload={},
+                    )
+                )
+
     def test_test_email_endpoint_requires_auth_and_sends_one_message(self):
         sent = []
 
@@ -84,7 +115,7 @@ class EntryFeatureTests(unittest.TestCase):
         authorized = types.SimpleNamespace(
             url="https://example.test/test-email?source=manual",
             method="POST",
-            headers={"authorization": "Bearer test-token"},
+            headers={"authorization": "bearer test-token"},
         )
 
         with patch.object(

@@ -71,8 +71,21 @@ class JsonHttpClient:
                     ) from error
 
             if status not in (429, 529) or attempt == 3:
+                error_detail = ""
+                try:
+                    error_payload = json.loads(response_text)
+                except json.JSONDecodeError:
+                    error_payload = None
+                if isinstance(error_payload, dict):
+                    error_name = error_payload.get("name")
+                    error_message = error_payload.get("message")
+                    if isinstance(error_name, str):
+                        error_detail += f" ({error_name[:80]})"
+                    if isinstance(error_message, str):
+                        safe_message = " ".join(error_message.split())[:400]
+                        error_detail += f": {safe_message}"
                 raise WatchdogError(
-                    f"HTTP {status} from {url.split('/')[2]}."
+                    f"HTTP {status} from {url.split('/')[2]}{error_detail}."
                 )
             retry_after = response.headers.get("retry-after")
             try:
@@ -989,7 +1002,13 @@ class Default(WorkerEntrypoint):
                 return Response("POST required.", status=405)
             token = getattr(self.env, "NOTION_TOKEN", "")
             authorization = request.headers.get("authorization") or ""
-            supplied = authorization.removeprefix("Bearer ").encode("utf-8")
+            authorization_parts = authorization.split(None, 1)
+            supplied = (
+                authorization_parts[1].strip().encode("utf-8")
+                if len(authorization_parts) == 2
+                and authorization_parts[0].casefold() == "bearer"
+                else b""
+            )
             expected = token.encode("utf-8") if isinstance(token, str) else b""
             if not expected or not hmac.compare_digest(supplied, expected):
                 return Response("Unauthorized", status=401)
