@@ -16,6 +16,7 @@ from logic import (
     find_active_sprint,
     is_done,
     is_human_comment,
+    is_update_command_comment,
     latest_valid_update,
     marker_index,
     owner_users,
@@ -513,6 +514,9 @@ class Watchdog:
         url = task.get("url", "")
         owners = owner_users(task, self.owner_property)
         scope = f"task:{page_id}"
+        update_required = await self._process_admin_update_commands(
+            comments, page_id, title, url, owners, now, state
+        )
         sentiment_alerts = await self._process_sentiment_comments(
             comments,
             page_id,
@@ -523,6 +527,9 @@ class Watchdog:
             state,
         )
         comments_by_id = {comment.get("id"): comment for comment in comments}
+
+        if update_required:
+            return sentiment_alerts
 
         for kind in ("short", "stage1", "stage2"):
             for key, values in state.events(scope, kind):
@@ -563,7 +570,10 @@ class Watchdog:
                 state.mark(scope, "short", comment_id, "sent", now)
 
         last_update, update_id = latest_valid_update(
-            comments, task["created_time"], self.min_comment_chars
+            comments,
+            task["created_time"],
+            self.min_comment_chars,
+            getattr(self, "manager_id", None),
         )
         cycle = stable_key(update_id)
         if now - last_update >= INACTIVITY:
@@ -610,6 +620,86 @@ class Watchdog:
             )
             state.mark(scope, "stage2", cycle, "sent", now)
         return sentiment_alerts
+
+    async def _process_admin_update_commands(
+        self,
+        comments: list[dict[str, Any]],
+        page_id: str,
+        title: str,
+        url: str,
+        owners: list[dict[str, Any]],
+        now: datetime,
+        state: PersistentState,
+    ) -> bool:
+        scope = f"task:{page_id}"
+        commands: list[tuple[datetime, dict[str, Any], dict[str, Any]]] = []
+        for comment in comments:
+            command = is_update_command_comment(comment, self.manager_id)
+            if command is None:
+                continue
+            comment_id = comment.get("id")
+            created = comment.get("created_time")
+            if not comment_id or not isinstance(created, str):
+                continue
+            commands.append((parse_timestamp(created), comment, command))
+
+        update_required = False
+        for _comment_time, comment, command in sorted(commands, key=lambda item: item[0]):
+            comment_id = comment["id"]
+            if command["done"]:
+                update_required = False
+            elif command["required"] or command["notify"]:
+                update_required = True
+
+            if not command["notify"]:
+                continue
+
+            key = stable_key(comment_id)
+            if not state.has(scope, "admin-notify", key, "comment"):
+                contents = command["contents"]
+                if contents:
+                    quoted_contents = "\n".join(
+                        f"> {line}" if line else ">"
+                        for line in contents.splitlines()
+                    )
+                    owner_message = f"Ari sent the message below:\n{quoted_contents}"
+                    public_message = f"Ari sent the message below:\n{quoted_contents}"
+                else:
+                    owner_message = "Update required"
+                    public_message = "Update required"
+                owner_people = await self._people(owners)
+                rich_text = [
+                    self._mention(person["id"]) for person in owner_people
+                ] + self._text(f" {public_message}")
+                if contents:
+                    rich_text.extend(
+                        self._text("\n")
+                        + [
+                            {
+                                "type": "text",
+                                "text": {
+                                    "content": "Open task",
+                                    "link": {"url": url},
+                                },
+                            }
+                        ]
+                    )
+                else:
+                    rich_text.extend(self._text(f"\n{url}"))
+                await self.notion.add_comment(page_id, rich_text)
+                state.mark(scope, "admin-notify", key, "comment", now)
+
+            if not state.has(scope, "admin-notify", key, "sent"):
+                recipients = await self._people(owners)
+                await self._send_email(
+                    [person["email"] for person in recipients],
+                    f"Update required: {title}",
+                    f"{owner_message}\n\nTask: {url}",
+                    f"admin-notify:{page_id}:{key}",
+                )
+                state.mark(scope, "admin-notify", key, "sent", now)
+
+        return update_required
 
     async def _process_sentiment_comments(
         self,
@@ -712,7 +802,10 @@ class Watchdog:
                     completed.add(title)
             else:
                 last_update, _ = latest_valid_update(
-                    comments, task["created_time"], self.min_comment_chars
+                    comments,
+                    task["created_time"],
+                    self.min_comment_chars,
+                    getattr(self, "manager_id", None),
                 )
                 if now - last_update >= INACTIVITY:
                     attention.setdefault(title, set()).add("currently stalled")

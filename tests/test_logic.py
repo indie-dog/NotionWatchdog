@@ -10,6 +10,8 @@ from src.logic import (
     latest_valid_update,
     marker,
     marker_index,
+    is_update_command_comment,
+    parse_update_command,
     short_human_comments,
     valid_comment,
 )
@@ -238,6 +240,73 @@ class WatchdogLogicTests(unittest.TestCase):
                 {**comment, "rich_text": [{"plain_text": "x" * 29 + "?"}]}, 30
             )
         )
+
+    def test_update_commands_parse_full_names_shorthands_and_combinations(self):
+        self.assertEqual(
+            parse_update_command("/update done"),
+            {"done": True, "required": False, "notify": False, "contents": None},
+        )
+        self.assertEqual(
+            parse_update_command("/update r"),
+            {"done": False, "required": True, "notify": False, "contents": None},
+        )
+        self.assertEqual(
+            parse_update_command("/update notify Please send an update."),
+            {
+                "done": False,
+                "required": False,
+                "notify": True,
+                "contents": "Please send an update.",
+            },
+        )
+        self.assertEqual(
+            parse_update_command("/update n"),
+            {"done": False, "required": False, "notify": True, "contents": None},
+        )
+        self.assertEqual(
+            parse_update_command("/update rn"),
+            {"done": False, "required": True, "notify": True, "contents": None},
+        )
+        self.assertIsNone(parse_update_command("[rn]"))
+
+    def test_update_command_requires_manager_author(self):
+        manager_comment = {
+            "created_by": {"type": "person", "id": "manager-id"},
+            "rich_text": [{"plain_text": "/update d"}],
+        }
+        owner_comment = {
+            "created_by": {"type": "person", "id": "owner-id"},
+            "rich_text": [{"plain_text": "/update done"}],
+        }
+        self.assertEqual(
+            is_update_command_comment(manager_comment, "manager-id"),
+            {"done": True, "required": False, "notify": False, "contents": None},
+        )
+        self.assertIsNone(is_update_command_comment(owner_comment, "manager-id"))
+
+    def test_done_command_resets_inactivity_clock_only_for_manager(self):
+        comments = [
+            {
+                "id": "owner-done",
+                "created_time": "2026-12-22T09:00:00Z",
+                "created_by": {"type": "person", "id": "owner-id"},
+                "rich_text": [{"plain_text": "/update done"}],
+            },
+            {
+                "id": "manager-done",
+                "created_time": "2026-12-22T10:00:00Z",
+                "created_by": {"type": "person", "id": "manager-id"},
+                "rich_text": [{"plain_text": "/update d"}],
+            },
+        ]
+        latest, update_id = latest_valid_update(
+            comments,
+            "2026-12-20T00:00:00Z",
+            30,
+            "manager-id",
+        )
+        self.assertEqual(update_id, "manager-done")
+        self.assertEqual(latest.isoformat(), "2026-12-22T10:00:00+00:00")
 
 
 if __name__ == "__main__":

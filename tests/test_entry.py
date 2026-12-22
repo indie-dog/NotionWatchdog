@@ -152,6 +152,71 @@ class EntryFeatureTests(unittest.TestCase):
         self.assertIn("No Notion tasks or comments", emails[0][2])
         self.assertTrue(emails[0][3].startswith("test-email:"))
 
+    def test_admin_notify_standard_and_custom_messages(self):
+        watchdog = entry.Watchdog.__new__(entry.Watchdog)
+        watchdog.manager_id = "manager-id"
+        watchdog.notion = FakeNotion()
+        emails = []
+
+        async def send_email(recipients, subject, message, event_key):
+            emails.append((recipients, subject, message, event_key))
+
+        async def people(_owners):
+            return [{"id": "owner-id", "name": "Owner", "email": "owner@example.com"}]
+
+        watchdog._send_email = send_email
+        watchdog._people = people
+        state = entry.PersistentState(
+            FakeKV(), "task-key", {"version": 1, "cursor": None, "events": {}}
+        )
+        now = datetime(2026, 12, 22, 10, tzinfo=timezone.utc)
+        owners = [{"id": "owner-id"}]
+
+        standard = {
+            "id": "standard-notify",
+            "created_time": "2026-12-22T09:00:00Z",
+            "created_by": {"type": "person", "id": "manager-id"},
+            "rich_text": [{"plain_text": "/update notify"}],
+        }
+        custom = {
+            "id": "custom-notify",
+            "created_time": "2026-12-22T09:30:00Z",
+            "created_by": {"type": "person", "id": "manager-id"},
+            "rich_text": [{"plain_text": "/update notify Please add test results by Friday"}],
+        }
+
+        standard_required = asyncio.run(
+            watchdog._process_admin_update_commands(
+                [standard], "task-id", "Drive train", "https://notion.so/task",
+                owners, now, state,
+            )
+        )
+        custom_required = asyncio.run(
+            watchdog._process_admin_update_commands(
+                [custom], "task-id", "Drive train", "https://notion.so/task",
+                owners, now, state,
+            )
+        )
+
+        self.assertTrue(standard_required)
+        self.assertTrue(custom_required)
+        self.assertEqual(emails[0][0], ["owner@example.com"])
+        self.assertEqual(emails[0][2], "Update required\n\nTask: https://notion.so/task")
+        self.assertIn("Ari sent the message below:", emails[1][2])
+        self.assertIn("> Please add test results by Friday", emails[1][2])
+        self.assertIn("Update required", repr(watchdog.notion.added_comments[0][1]))
+        self.assertIn(
+            "> Please add test results by Friday",
+            repr(watchdog.notion.added_comments[1][1]),
+        )
+        comment_rich_text = watchdog.notion.added_comments[1][1]
+        links = [
+            item["text"].get("link", {}).get("url")
+            for item in comment_rich_text
+            if item.get("type") == "text"
+        ]
+        self.assertIn("https://notion.so/task", links)
+
     def test_sprint_end_alert_is_deduplicated_in_kv(self):
         watchdog = entry.Watchdog.__new__(entry.Watchdog)
         watchdog.manager_email = "manager@example.com"

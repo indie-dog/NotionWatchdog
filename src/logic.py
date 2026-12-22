@@ -157,11 +157,23 @@ def parse_timestamp(value: str) -> datetime:
 
 
 def latest_valid_update(
-    comments: list[dict[str, Any]], created_time: str, min_chars: int
+    comments: list[dict[str, Any]],
+    created_time: str,
+    min_chars: int,
+    manager_id: str | None = None,
 ) -> tuple[datetime, str]:
     latest = parse_timestamp(created_time)
     update_id = f"created:{created_time}"
     for comment in comments:
+        if manager_id:
+            command = is_update_command_comment(comment, manager_id)
+            if command:
+                if command["done"]:
+                    comment_time = parse_timestamp(comment["created_time"])
+                    if comment_time > latest:
+                        latest = comment_time
+                        update_id = comment["id"]
+                continue
         if not valid_comment(comment, min_chars):
             continue
         comment_time = parse_timestamp(comment["created_time"])
@@ -191,6 +203,55 @@ def is_human_comment(comment: dict[str, Any]) -> bool:
         return False
     author = comment.get("created_by", {})
     return isinstance(author, dict) and author.get("type") != "bot"
+
+
+UPDATE_TOKEN_ALIASES = {
+    "done": "done",
+    "d": "done",
+    "required": "required",
+    "r": "required",
+    "notify": "notify",
+    "n": "notify",
+}
+
+
+def parse_update_command(text: str) -> dict[str, Any] | None:
+    """Parse an owner-only slash update command."""
+    stripped = text.strip()
+    slash_match = re.match(
+        r"(?is)^/update(?:\s+(done|d|required|r|notify|n|rn|nr)"
+        r"(?:\s+(.+))?)?\s*$",
+        stripped,
+    )
+    if not slash_match:
+        return None
+
+    raw_tokens = slash_match.group(1) or ""
+    contents = slash_match.group(2)
+    if raw_tokens.casefold() in ("rn", "nr"):
+        tokens = ["required", "notify"]
+    else:
+        tokens = [
+            UPDATE_TOKEN_ALIASES.get(part.casefold(), part.casefold())
+            for part in re.split(r"[\s,]+", raw_tokens)
+            if part
+        ]
+
+    flags = {
+        "done": "done" in tokens,
+        "required": "required" in tokens,
+        "notify": "notify" in tokens,
+        "contents": contents.strip() if isinstance(contents, str) and contents.strip() else None,
+    }
+    return flags if flags["done"] or flags["required"] or flags["notify"] else None
+
+
+def is_update_command_comment(comment: dict[str, Any], manager_id: str) -> dict[str, Any] | None:
+    author = comment.get("created_by", {})
+    if not isinstance(author, dict) or author.get("id") != manager_id:
+        return None
+    text = rich_text_plain_text(comment.get("rich_text", [])).strip()
+    return parse_update_command(text)
 
 
 def comment_sentiment(text: str) -> tuple[float, float, list[str]]:

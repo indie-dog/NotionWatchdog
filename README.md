@@ -13,6 +13,23 @@ A Python Worker that runs hourly, checks tasks linked to the single active sprin
 - Sends a daily progress digest at `DAILY_DIGEST_HOUR_UTC` (UTC), listing completed tasks, valid updates, attention events, stalled tasks, and the sprint snapshot.
 - Includes a task or sprint link in every email. Resend idempotency keys and KV-backed event state prevent repeat alerts during normal hourly operation.
 
+## Owner update comments
+
+Only the Notion user configured as `MY_NOTION_USER_ID` can use update commands. The watchdog accepts full names and short shorthand forms:
+
+- `/update done` or `/update d` resets the task inactivity clock at the comment time.
+- `/update required` or `/update r` flags that an update is required without sending a notification.
+- `/update notify` or `/update n` sends the standard "Update required" notification to the task owner and leaves the task flagged as update required.
+- `/update notify {contents}` or `/update n {contents}` sends a custom notification. For example, `/update notify Please add test results by Friday` posts and emails:
+
+  ```text
+  Ari sent the message below:
+  > Please add test results by Friday
+  ```
+
+  The Notion comment includes an `Open task` link, and the email includes a task link after the quoted message.
+- `/update rn` is shorthand for required plus notify.
+
 ## Configure Notion
 
 1. Create a Notion internal integration and share both the task and sprint databases with it.
