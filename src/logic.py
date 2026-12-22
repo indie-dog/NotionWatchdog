@@ -23,6 +23,43 @@ SENTIMENT_PHRASES = (
 NEGATED_BLOCKER = re.compile(
     r"\b(?:not|isn't|isnt|never|no longer|wasn't|wasnt)\s+$", re.IGNORECASE
 )
+QUESTION_PATTERNS = (
+    re.compile(
+        r"^(?:who|what|when|where|why|how|which|whose|whom)\s+"
+        r"(?:am|are|is|was|were|do|does|did|can|could|would|will|should|"
+        r"shall|may|might|have|has|had)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:who|what|when|where|why|how|which|whose|whom)\s+"
+        r"(?:happened|happens|works?|worked|caused|changed|failed|broke|"
+        r"occurred|went|became|stopped|started|to)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:am|are|is|was|were|do|does|did|can|could|would|will|should|"
+        r"shall|may|might|have|has|had)\s+"
+        r"(?:i|we|you|they|he|she|it|someone|anyone|somebody|anybody|"
+        r"there|this|that|a|an|the|my|your|our|its|these|those|some|any)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:any|anyone|anybody|someone|somebody)\s+"
+        r"(?:ideas?|suggestions?|thoughts?|updates?|know|seen|tried|"
+        r"help|available|able)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:i\s+)?(?:wonder|need to know|would like to know)\s+"
+        r"(?:if|whether|what|when|where|why|how|who)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:(?:i'm|im|we're|we are)\s+)?(?:wondering|curious)\s+"
+        r"(?:if|whether|what|when|where|why|how|who)\b",
+        re.IGNORECASE,
+    ),
+)
 _SENTIMENT_ANALYZER = SentimentIntensityAnalyzer()
 
 
@@ -125,8 +162,7 @@ def latest_valid_update(
     latest = parse_timestamp(created_time)
     update_id = f"created:{created_time}"
     for comment in comments:
-        text = rich_text_plain_text(comment.get("rich_text", [])).strip()
-        if not is_human_comment(comment) or len(text) < min_chars:
+        if not valid_comment(comment, min_chars):
             continue
         comment_time = parse_timestamp(comment["created_time"])
         if comment_time > latest:
@@ -176,10 +212,21 @@ def comment_sentiment(text: str) -> tuple[float, float, list[str]]:
     return compound, hybrid, matched
 
 
+def is_question(text: str) -> bool:
+    stripped = text.strip()
+    if stripped.endswith("?"):
+        return True
+    sentences = re.split(r"[\n.!?:]+", stripped)
+    return any(
+        pattern.match(sentence.strip())
+        for sentence in sentences
+        for pattern in QUESTION_PATTERNS
+    )
+
+
 def valid_comment(comment: dict[str, Any], min_chars: int) -> bool:
-    return is_human_comment(comment) and len(
-        rich_text_plain_text(comment.get("rich_text", [])).strip()
-    ) >= min_chars
+    text = rich_text_plain_text(comment.get("rich_text", [])).strip()
+    return is_human_comment(comment) and len(text) >= min_chars and not is_question(text)
 
 
 def short_human_comments(
@@ -190,6 +237,7 @@ def short_human_comments(
         for comment in comments
         if is_human_comment(comment)
         and len(rich_text_plain_text(comment.get("rich_text", [])).strip()) < min_chars
+        and not is_question(rich_text_plain_text(comment.get("rich_text", [])))
     ]
 
 

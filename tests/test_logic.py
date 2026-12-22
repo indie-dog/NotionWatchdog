@@ -71,6 +71,61 @@ class WatchdogLogicTests(unittest.TestCase):
         self.assertEqual(latest.isoformat(), "2026-12-22T10:00:00+00:00")
         self.assertEqual(short_human_comments(comments, 30), comments[:1])
 
+    def test_question_does_not_count_as_progress_update(self):
+        update = {
+            "id": "update",
+            "created_time": "2026-12-22T09:00:00Z",
+            "rich_text": [{"plain_text": "Investigated the issue and found the cause."}],
+            "created_by": {"type": "person", "id": "person-id"},
+        }
+        question = {
+            "id": "question",
+            "created_time": "2026-12-22T10:00:00Z",
+            "rich_text": [{"plain_text": "What should I try next"}],
+            "created_by": {"type": "person", "id": "person-id"},
+        }
+
+        latest, update_id = latest_valid_update(
+            [update, question], "2026-12-20T00:00:00Z", 30
+        )
+
+        self.assertEqual(update_id, "update")
+        self.assertEqual(latest.isoformat(), "2026-12-22T09:00:00+00:00")
+        self.assertFalse(valid_comment(question, 30))
+
+    def test_punctuation_free_questions_do_not_count_or_get_short_comment_nudges(self):
+        comment_texts = [
+            "What should I try next",
+            "What happened to the motor",
+            "Can someone help me diagnose the motor issue",
+            "Is the motor controller compatible",
+            "Any suggestions",
+            "I wonder whether the sensor is connected",
+        ]
+        questions = [
+            {
+                "id": f"question-{index}",
+                "rich_text": [{"plain_text": text}],
+                "created_by": {"type": "person", "id": "person-id"},
+            }
+            for index, text in enumerate(comment_texts)
+        ]
+
+        self.assertTrue(all(not valid_comment(comment, 10) for comment in questions))
+        self.assertEqual(short_human_comments(questions, 30), [])
+
+    def test_question_classifier_does_not_reject_progress_descriptions(self):
+        progress = {
+            "id": "progress",
+            "rich_text": [
+                {"plain_text": "I investigated how the motor works and fixed the issue."}
+            ],
+            "created_by": {"type": "person", "id": "person-id"},
+        }
+
+        self.assertTrue(valid_comment(progress, 30))
+        self.assertEqual(short_human_comments([progress], 30), [])
+
     def test_watchdog_notifications_do_not_reset_inactivity(self):
         comment = {
             "id": "watchdog-reminder",
@@ -178,6 +233,11 @@ class WatchdogLogicTests(unittest.TestCase):
         }
         self.assertTrue(valid_comment(comment, 30))
         self.assertFalse(valid_comment({**comment, "rich_text": [{"plain_text": "x" * 29}]}, 30))
+        self.assertFalse(
+            valid_comment(
+                {**comment, "rich_text": [{"plain_text": "x" * 29 + "?"}]}, 30
+            )
+        )
 
 
 if __name__ == "__main__":

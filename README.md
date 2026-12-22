@@ -6,7 +6,7 @@ A Python Worker that runs hourly, checks tasks linked to the single active sprin
 
 - Finds the sprint whose date range includes the current UTC date. If overlapping sprints are found, the run fails instead of choosing one arbitrarily.
 - Queries tasks with a Notion relation filter for that sprint only, then ignores archived, trashed, and configured done-status tasks.
-- Counts human comments with at least `MIN_COMMENT_CHARS` characters as updates. Short comments are excluded from the inactivity clock and get one tagged comment and one email per source comment.
+- Counts human comments with at least `MIN_COMMENT_CHARS` characters that are not recognizable questions as updates. Questions, including common question phrasing without a trailing `?`, do not reset the inactivity clock or appear as updates; short questions are also excluded from short-comment nudges.
 - Posts a 48-hour owner reminder and, if no later valid update arrives, escalates to the owner and team leader 48 hours after the reminder.
 - Sends the team leader a next-sprint planning email one calendar day before the sprint end date.
 - Scores new human comments with VADER plus a small robotics/engineering blocker lexicon; negative flags go only to the team leader's email, with no public mention.
