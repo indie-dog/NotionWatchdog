@@ -1,0 +1,200 @@
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+import hashlib
+import re
+from typing import Any
+
+from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+
+
+MARKER_PATTERN = re.compile(r"watchdog:([a-z0-9-]+):([A-Za-z0-9_-]+):(comment|sent)")
+SENTIMENT_PHRASES = (
+    "burned out",
+    "can't figure out",
+    "cant figure out",
+    "cannot figure out",
+    "keep failing",
+    "not working",
+    "stripped",
+    "stuck",
+    "unsure",
+)
+NEGATED_BLOCKER = re.compile(
+    r"\b(?:not|isn't|isnt|never|no longer|wasn't|wasnt)\s+$", re.IGNORECASE
+)
+_SENTIMENT_ANALYZER = SentimentIntensityAnalyzer()
+
+
+def marker(kind: str, key: str, state: str) -> str:
+    return f"watchdog:{kind}:{key}:{state}"
+
+
+def marker_index(comments: list[dict[str, Any]]) -> dict[tuple[str, str, str], dict[str, Any]]:
+    indexed: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for comment in comments:
+        text = rich_text_plain_text(comment.get("rich_text", []))
+        for match in MARKER_PATTERN.finditer(text):
+            indexed[(match.group(1), match.group(2), match.group(3))] = comment
+    return indexed
+
+
+def rich_text_plain_text(rich_text: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for item in rich_text:
+        plain = item.get("plain_text")
+        if isinstance(plain, str):
+            parts.append(plain)
+            continue
+        text = item.get("text")
+        if isinstance(text, dict) and isinstance(text.get("content"), str):
+            parts.append(text["content"])
+    return "".join(parts)
+
+
+def property_title(page: dict[str, Any]) -> str:
+    for value in page.get("properties", {}).values():
+        if isinstance(value, dict) and value.get("type") == "title":
+            return rich_text_plain_text(value.get("title", [])) or "Untitled"
+    return "Untitled"
+
+
+def status_name(page: dict[str, Any], property_name: str) -> str:
+    value = page.get("properties", {}).get(property_name, {})
+    if not isinstance(value, dict):
+        return ""
+    value_type = value.get("type")
+    status = value.get(value_type, {})
+    return status.get("name", "") if isinstance(status, dict) else ""
+
+
+def is_done(page: dict[str, Any], property_name: str, done_statuses: set[str]) -> bool:
+    return status_name(page, property_name).strip().casefold() in {
+        status.strip().casefold() for status in done_statuses
+    }
+
+
+def parse_notion_date(value: str) -> date:
+    if len(value) == 10:
+        return date.fromisoformat(value)
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).date()
+
+
+def sprint_date_range(
+    page: dict[str, Any], property_name: str
+) -> tuple[date, date] | None:
+    value = page.get("properties", {}).get(property_name, {})
+    date_value = value.get("date") if isinstance(value, dict) else None
+    if not isinstance(date_value, dict):
+        return None
+    start = date_value.get("start")
+    end = date_value.get("end")
+    if not isinstance(start, str) or not isinstance(end, str):
+        return None
+    return parse_notion_date(start), parse_notion_date(end)
+
+
+def find_active_sprint(
+    sprints: list[dict[str, Any]], property_name: str, today: date
+) -> dict[str, Any] | None:
+    active = []
+    for sprint in sprints:
+        date_range = sprint_date_range(sprint, property_name)
+        if date_range is not None and date_range[0] <= today <= date_range[1]:
+            active.append(sprint)
+    if len(active) > 1:
+        raise ValueError(
+            f"Found {len(active)} active sprints; expected at most one."
+        )
+    return active[0] if active else None
+
+
+def parse_timestamp(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def latest_valid_update(
+    comments: list[dict[str, Any]], created_time: str, min_chars: int
+) -> tuple[datetime, str]:
+    latest = parse_timestamp(created_time)
+    update_id = f"created:{created_time}"
+    for comment in comments:
+        text = rich_text_plain_text(comment.get("rich_text", [])).strip()
+        if "watchdog:" in text or len(text) < min_chars:
+            continue
+        comment_time = parse_timestamp(comment["created_time"])
+        if comment_time > latest:
+            latest = comment_time
+            update_id = comment["id"]
+    return latest, update_id
+
+
+def escalation_due(
+    stage1_comment: dict[str, Any] | None,
+    stage1_sent: bool,
+    stage2_exists: bool,
+    now: datetime,
+) -> bool:
+    if not stage1_comment or not stage1_sent or stage2_exists:
+        return False
+    reminder_time = parse_timestamp(stage1_comment["created_time"])
+    return now - reminder_time >= timedelta(hours=48)
+
+
+def is_human_comment(comment: dict[str, Any]) -> bool:
+    if "watchdog:" in rich_text_plain_text(comment.get("rich_text", [])):
+        return False
+    author = comment.get("created_by", {})
+    return isinstance(author, dict) and author.get("type") != "bot"
+
+
+def comment_sentiment(text: str) -> tuple[float, float, list[str]]:
+    scores = _SENTIMENT_ANALYZER.polarity_scores(text)
+    compound = float(scores["compound"])
+    lowered = text.casefold().replace("’", "'")
+    matched: list[str] = []
+    for phrase in SENTIMENT_PHRASES:
+        pattern = rf"(?<!\w){re.escape(phrase)}(?!\w)"
+        match = re.search(pattern, lowered)
+        if match is None:
+            continue
+        prefix = lowered[max(0, match.start() - 20) : match.start()]
+        if phrase not in ("not working",) and NEGATED_BLOCKER.search(prefix):
+            continue
+        matched.append(phrase)
+    boost = sum(1.0 if phrase == "not working" else 0.4 for phrase in matched)
+    hybrid = max(-1.0, compound - min(boost, 2.0))
+    return compound, hybrid, matched
+
+
+def valid_comment(comment: dict[str, Any], min_chars: int) -> bool:
+    return is_human_comment(comment) and len(
+        rich_text_plain_text(comment.get("rich_text", [])).strip()
+    ) >= min_chars
+
+
+def short_human_comments(
+    comments: list[dict[str, Any]], min_chars: int
+) -> list[dict[str, Any]]:
+    return [
+        comment
+        for comment in comments
+        if is_human_comment(comment)
+        and len(rich_text_plain_text(comment.get("rich_text", [])).strip()) < min_chars
+    ]
+
+
+def stable_key(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:24]
+
+
+def owner_users(page: dict[str, Any], property_name: str) -> list[dict[str, Any]]:
+    value = page.get("properties", {}).get(property_name, {})
+    people = value.get("people", []) if isinstance(value, dict) else []
+    return [person for person in people if isinstance(person, dict) and person.get("id")]

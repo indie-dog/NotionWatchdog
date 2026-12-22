@@ -1,0 +1,164 @@
+import unittest
+from datetime import date, datetime
+
+from src.logic import (
+    escalation_due,
+    comment_sentiment,
+    find_active_sprint,
+    is_human_comment,
+    is_done,
+    latest_valid_update,
+    marker,
+    marker_index,
+    short_human_comments,
+    valid_comment,
+)
+
+
+def sprint(start, end):
+    return {
+        "id": "sprint-id",
+        "properties": {
+            "Sprint dates": {
+                "type": "date",
+                "date": {"start": start, "end": end},
+            }
+        },
+    }
+
+
+class WatchdogLogicTests(unittest.TestCase):
+    def test_sprint_bounds_are_inclusive(self):
+        current = sprint("2026-12-01", "2026-12-22")
+        self.assertIs(
+            find_active_sprint([current], "Sprint dates", date(2026, 12, 22)),
+            current,
+        )
+        self.assertIsNone(
+            find_active_sprint([current], "Sprint dates", date(2026, 12, 23))
+        )
+
+    def test_overlapping_active_sprints_fail_clearly(self):
+        with self.assertRaisesRegex(ValueError, "expected at most one"):
+            find_active_sprint(
+                [
+                    sprint("2026-12-01", "2026-12-22"),
+                    sprint("2026-12-20", "2026-12-30"),
+                ],
+                "Sprint dates",
+                date(2026, 12, 21),
+            )
+
+    def test_short_comment_does_not_reset_inactivity(self):
+        comments = [
+            {
+                "id": "short",
+                "created_time": "2026-12-22T09:00:00Z",
+                "rich_text": [{"plain_text": "Working on it"}],
+                "created_by": {"type": "person", "id": "person-id"},
+            },
+            {
+                "id": "valid",
+                "created_time": "2026-12-22T10:00:00Z",
+                "rich_text": [{"plain_text": "Investigated the issue and found the cause."}],
+                "created_by": {"type": "person", "id": "person-id"},
+            },
+        ]
+        latest, update_id = latest_valid_update(
+            comments, "2026-12-20T00:00:00Z", 30
+        )
+        self.assertEqual(update_id, "valid")
+        self.assertEqual(latest.isoformat(), "2026-12-22T10:00:00+00:00")
+        self.assertEqual(short_human_comments(comments, 30), comments[:1])
+
+    def test_watchdog_markers_can_be_recovered_from_comments(self):
+        comments = [
+            {
+                "id": "notification",
+                "rich_text": [
+                    {"plain_text": f"Reminder [{marker('stage1', 'cycle123', 'comment')}]"}
+                ],
+            },
+            {
+                "id": "ack",
+                "rich_text": [
+                    {"plain_text": f"[{marker('stage1', 'cycle123', 'sent')}]"}
+                ],
+            },
+        ]
+        indexed = marker_index(comments)
+        self.assertIn(("stage1", "cycle123", "comment"), indexed)
+        self.assertIn(("stage1", "cycle123", "sent"), indexed)
+
+    def test_escalation_waits_48_hours_after_stage1_comment(self):
+        reminder = {"created_time": "2026-12-20T00:00:00Z"}
+        self.assertFalse(
+            escalation_due(
+                reminder,
+                True,
+                False,
+                datetime.fromisoformat("2026-12-21T23:59:00+00:00"),
+            )
+        )
+        self.assertTrue(
+            escalation_due(
+                reminder,
+                True,
+                False,
+                datetime.fromisoformat("2026-12-22T00:00:00+00:00"),
+            )
+        )
+        self.assertFalse(
+            escalation_due(
+                reminder,
+                False,
+                False,
+                datetime.fromisoformat("2026-12-22T00:00:00+00:00"),
+            )
+        )
+
+    def test_status_comparison_is_case_insensitive(self):
+        page = {
+            "properties": {
+                "Status": {
+                    "type": "status",
+                    "status": {"name": "completed"},
+                }
+            }
+        }
+        self.assertTrue(is_done(page, "Status", {"Completed", "Archived"}))
+
+    def test_sentiment_handles_negation_intensity_and_engineering_blockers(self):
+        _, not_working, _ = comment_sentiment("The robot is NOT working!!! 😞")
+        _, stuck_score, phrases = comment_sentiment("I'm stuck on this mechanism.")
+        _, negated_stuck, _ = comment_sentiment("I'm not stuck anymore.")
+        _, unsure_score, _ = comment_sentiment("I'm unsure how to fix this.")
+        self.assertLess(not_working, -0.35)
+        self.assertLess(stuck_score, -0.35)
+        self.assertEqual(phrases, ["stuck"])
+        self.assertGreater(negated_stuck, -0.35)
+        self.assertLess(unsure_score, -0.35)
+
+    def test_sentiment_ignores_machine_and_bot_comments(self):
+        machine_comment = {
+            "created_by": {"type": "bot", "id": "bot-id"},
+            "rich_text": [{"plain_text": "This is terrible and stuck"}],
+        }
+        marker_comment = {
+            "created_by": {"type": "person", "id": "person-id"},
+            "rich_text": [{"plain_text": "[watchdog:stage1:cycle123:comment]"}],
+        }
+        self.assertFalse(is_human_comment(machine_comment))
+        self.assertFalse(is_human_comment(marker_comment))
+
+    def test_valid_comment_keeps_minimum_character_boundary(self):
+        comment = {
+            "created_by": {"type": "person", "id": "person-id"},
+            "rich_text": [{"plain_text": "x" * 30}],
+        }
+        self.assertTrue(valid_comment(comment, 30))
+        self.assertFalse(valid_comment({**comment, "rich_text": [{"plain_text": "x" * 29}]}, 30))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,17 @@
+name = "notion-task-sprint-watchdog"
+main = "src/entry.py"
+compatibility_date = "2026-12-22"
+compatibility_flags = ["python_workers"]
+
+[vars]
+OWNER_PROPERTY = "Assignee"
+STATUS_PROPERTY = "Status"
+SPRINT_RELATION_PROPERTY = "Sprint"
+DONE_STATUSES = "Done,Completed,Archived"
+MIN_COMMENT_CHARS = "30"
+SPRINT_DATE_PROPERTY = "Sprint dates"
+SENTIMENT_THRESHOLD = "-0.35"
+DAILY_DIGEST_HOUR_UTC = "22"
+
+[triggers]
+crons = ["0 * * * *"]

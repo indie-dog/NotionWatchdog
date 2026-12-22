@@ -1,0 +1,11 @@
+[project]
+name = "notion-task-sprint-watchdog"
+version = "0.1.0"
+description = "Zero-extra-database Notion sprint watchdog on Cloudflare Workers"
+requires-python = ">=3.12"
+dependencies = [
+    "vadersentiment>=3.3.2",
+]
+
+[dependency-groups]
+dev = ["workers-py"]
