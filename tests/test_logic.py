@@ -71,7 +71,9 @@ class WatchdogLogicTests(unittest.TestCase):
         )
         self.assertEqual(update_id, "valid")
         self.assertEqual(latest.isoformat(), "2026-12-22T10:00:00+00:00")
-        self.assertEqual(short_human_comments(comments, 30), comments[:1])
+        self.assertEqual(
+            short_human_comments(comments, 30, {"person-id"}), comments[:1]
+        )
 
     def test_question_does_not_count_as_progress_update(self):
         update = {
@@ -114,7 +116,7 @@ class WatchdogLogicTests(unittest.TestCase):
         ]
 
         self.assertTrue(all(not valid_comment(comment, 10) for comment in questions))
-        self.assertEqual(short_human_comments(questions, 30), [])
+        self.assertEqual(short_human_comments(questions, 30, {"person-id"}), [])
 
     def test_question_classifier_does_not_reject_progress_descriptions(self):
         progress = {
@@ -126,7 +128,7 @@ class WatchdogLogicTests(unittest.TestCase):
         }
 
         self.assertTrue(valid_comment(progress, 30))
-        self.assertEqual(short_human_comments([progress], 30), [])
+        self.assertEqual(short_human_comments([progress], 30, {"person-id"}), [])
 
     def test_watchdog_notifications_do_not_reset_inactivity(self):
         comment = {
@@ -239,6 +241,32 @@ class WatchdogLogicTests(unittest.TestCase):
             valid_comment(
                 {**comment, "rich_text": [{"plain_text": "x" * 29 + "?"}]}, 30
             )
+        )
+
+    def test_update_commands_are_not_progress_or_short_comment_nudges(self):
+        comment = {
+            "created_by": {"type": "person", "id": "manager-id"},
+            "rich_text": [{"plain_text": "/update done"}],
+        }
+        self.assertFalse(valid_comment(comment, 30))
+        self.assertEqual(short_human_comments([comment], 30, {"manager-id"}), [])
+
+    def test_only_assigned_owners_receive_short_comment_nudges(self):
+        owner_comment = {
+            "id": "owner-comment",
+            "created_by": {"type": "person", "id": "owner-id"},
+            "rich_text": [{"plain_text": "Working on it"}],
+        }
+        non_owner_comment = {
+            "id": "non-owner-comment",
+            "created_by": {"type": "person", "id": "other-id"},
+            "rich_text": [{"plain_text": "Working on it"}],
+        }
+        self.assertEqual(
+            short_human_comments(
+                [owner_comment, non_owner_comment], 30, {"owner-id"}
+            ),
+            [owner_comment],
         )
 
     def test_update_commands_parse_full_names_shorthands_and_combinations(self):

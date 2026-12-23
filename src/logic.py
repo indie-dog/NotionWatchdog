@@ -287,16 +287,27 @@ def is_question(text: str) -> bool:
 
 def valid_comment(comment: dict[str, Any], min_chars: int) -> bool:
     text = rich_text_plain_text(comment.get("rich_text", [])).strip()
-    return is_human_comment(comment) and len(text) >= min_chars and not is_question(text)
+    return (
+        is_human_comment(comment)
+        and parse_update_command(text) is None
+        and len(text) >= min_chars
+        and not is_question(text)
+    )
 
 
 def short_human_comments(
-    comments: list[dict[str, Any]], min_chars: int
+    comments: list[dict[str, Any]],
+    min_chars: int,
+    owner_ids: set[str],
 ) -> list[dict[str, Any]]:
     return [
         comment
         for comment in comments
         if is_human_comment(comment)
+        and isinstance(comment.get("created_by"), dict)
+        and comment["created_by"].get("id") in owner_ids
+        and parse_update_command(rich_text_plain_text(comment.get("rich_text", [])).strip())
+        is None
         and len(rich_text_plain_text(comment.get("rich_text", [])).strip()) < min_chars
         and not is_question(rich_text_plain_text(comment.get("rich_text", [])))
     ]

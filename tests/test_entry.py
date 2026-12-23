@@ -120,11 +120,14 @@ class EntryFeatureTests(unittest.TestCase):
         class SignedWebhookRequest(WebhookRequest):
             headers = {"x-notion-signature": signature}
 
+        run_calls = []
+
         class FakeWatchdog:
             def __init__(self, env):
                 self.env = env
 
             async def run(self, now=None, sentiment_since=None):
+                run_calls.append(sentiment_since)
                 self.seen_since = sentiment_since
                 return {"tasks": 1}
 
@@ -133,10 +136,41 @@ class EntryFeatureTests(unittest.TestCase):
                 worker.fetch(SignedWebhookRequest(body))
             )
 
+            bot_body = json.dumps(
+                {
+                    "type": "comment.created",
+                    "entity": {"id": "bot-comment"},
+                    "authors": [{"type": "bot", "id": "notion-update-notifier"}],
+                }
+            )
+
+            class BotWebhookRequest(WebhookRequest):
+                headers = {
+                    "x-notion-signature": "sha256="
+                    + hmac.new(
+                        b"webhook-secret",
+                        bot_body.encode("utf-8"),
+                        hashlib.sha256,
+                    ).hexdigest()
+                }
+
+                def __init__(self):
+                    super().__init__(bot_body)
+
+            ignored_response = asyncio.run(
+                worker.fetch(BotWebhookRequest())
+            )
+
+        self.assertEqual(len(run_calls), 1)
         self.assertEqual(event_response.status, 200)
         self.assertEqual(
             json.loads(event_response.body),
             {"ok": True, "tasks": 1},
+        )
+        self.assertEqual(ignored_response.status, 200)
+        self.assertEqual(
+            json.loads(ignored_response.body),
+            {"ok": True, "ignored": True},
         )
 
     def test_webhook_verification_token_requires_auth_and_is_deleted_after_read(self):

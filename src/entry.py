@@ -370,9 +370,7 @@ class Watchdog:
         sentiment_since = sentiment_since or now - timedelta(hours=1)
         sentiment_since = sentiment_since.astimezone(timezone.utc)
 
-        sprints = await self.notion.query_pages(
-            sprint_source, [self.sprint_date_property]
-        )
+        sprints = await self.notion.query_pages(sprint_source, [])
         active_sprint = find_active_sprint(
             sprints, self.sprint_date_property, now.date()
         )
@@ -417,11 +415,7 @@ class Watchdog:
         try:
             tasks = await self.notion.query_pages(
                 task_source,
-                [
-                    self.owner_property,
-                    self.status_property,
-                    self.sprint_relation_property,
-                ],
+                [],
                 task_filter,
             )
         except Exception:
@@ -527,6 +521,7 @@ class Watchdog:
             state,
         )
         comments_by_id = {comment.get("id"): comment for comment in comments}
+        owner_ids = {owner["id"] for owner in owners}
 
         if update_required:
             return sentiment_alerts
@@ -535,12 +530,24 @@ class Watchdog:
             for key, values in state.events(scope, kind):
                 if "comment" not in values or "sent" in values:
                     continue
+                if kind == "short":
+                    source_comment = comments_by_id.get(key)
+                    if source_comment is None:
+                        raise WatchdogError(
+                            f"Cannot retry short-comment reminder for comment {key}."
+                        )
+                    author = source_comment.get("created_by", {})
+                    if not isinstance(author, dict) or author.get("id") not in owner_ids:
+                        state.mark(scope, "short", key, "sent", now)
+                        continue
                 await self._deliver_pending_task_event(
                     kind, key, page_id, title, url, owners, comments_by_id
                 )
                 state.mark(scope, kind, key, "sent", now)
 
-        for short_comment in short_human_comments(comments, self.min_comment_chars):
+        for short_comment in short_human_comments(
+            comments, self.min_comment_chars, owner_ids
+        ):
             comment_id = short_comment.get("id")
             if not comment_id:
                 continue
@@ -1290,6 +1297,16 @@ class Default(WorkerEntrypoint):
             if event_type not in (
                 "comment.created",
                 "page.discussion.comment.created",
+            ):
+                return Response(
+                    json.dumps({"ok": True, "ignored": True}),
+                    headers={"Content-Type": "application/json"},
+                )
+
+            authors = payload.get("authors")
+            if isinstance(authors, list) and authors and all(
+                isinstance(author, dict) and author.get("type") == "bot"
+                for author in authors
             ):
                 return Response(
                     json.dumps({"ok": True, "ignored": True}),
