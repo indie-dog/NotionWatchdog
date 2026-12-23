@@ -71,6 +71,72 @@ class FakeKV:
 
 
 class EntryFeatureTests(unittest.TestCase):
+    def test_watchdog_queries_date_and_task_properties_explicitly(self):
+        class RecordingNotion:
+            def __init__(self):
+                self.queries = []
+
+            async def data_source_id(self, database_id):
+                return f"source-{database_id}"
+
+            async def query_pages(self, source_id, filter_properties, filter_value=None):
+                self.queries.append(
+                    (source_id, filter_properties, filter_value)
+                )
+                if source_id == "source-sprints":
+                    return [
+                        {
+                            "id": "sprint-id",
+                            "url": "https://notion.so/sprint",
+                            "properties": {
+                                "Sprint": {
+                                    "type": "title",
+                                    "title": [{"plain_text": "Sprint 12"}],
+                                },
+                                "Dates": {
+                                    "type": "date",
+                                    "date": {
+                                        "start": "2026-12-01",
+                                        "end": "2026-12-31",
+                                    },
+                                },
+                            },
+                        }
+                    ]
+                return []
+
+            async def comments(self, _page_id):
+                return []
+
+        watchdog = entry.Watchdog.__new__(entry.Watchdog)
+        watchdog.notion = RecordingNotion()
+        watchdog.env = types.SimpleNamespace(WATCHDOG_STATE=FakeKV())
+        watchdog.task_database_id = "tasks"
+        watchdog.sprint_database_id = "sprints"
+        watchdog.sprint_date_property = "Dates"
+        watchdog.owner_property = "Assignees"
+        watchdog.status_property = "Status"
+        watchdog.sprint_relation_property = "Sprint"
+        watchdog.done_statuses = {"Done"}
+        watchdog.daily_digest_hour = 23
+
+        result = asyncio.run(
+            watchdog.run(now=datetime(2026, 12, 23, 12, tzinfo=timezone.utc))
+        )
+
+        self.assertEqual(result["active_sprints"], 1)
+        self.assertEqual(
+            watchdog.notion.queries,
+            [
+                ("source-sprints", ["Dates"], None),
+                (
+                    "source-tasks",
+                    ["Assignees", "Status", "Sprint"],
+                    {"property": "Sprint", "relation": {"contains": "sprint-id"}},
+                ),
+            ],
+        )
+
     def test_notion_webhook_verification_and_comment_event(self):
         worker = entry.Default()
         worker.env = types.SimpleNamespace(

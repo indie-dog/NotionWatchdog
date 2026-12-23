@@ -370,7 +370,9 @@ class Watchdog:
         sentiment_since = sentiment_since or now - timedelta(hours=1)
         sentiment_since = sentiment_since.astimezone(timezone.utc)
 
-        sprints = await self.notion.query_pages(sprint_source, [])
+        sprints = await self.notion.query_pages(
+            sprint_source, [self.sprint_date_property]
+        )
         active_sprint = find_active_sprint(
             sprints, self.sprint_date_property, now.date()
         )
@@ -415,7 +417,11 @@ class Watchdog:
         try:
             tasks = await self.notion.query_pages(
                 task_source,
-                [],
+                [
+                    self.owner_property,
+                    self.status_property,
+                    self.sprint_relation_property,
+                ],
                 task_filter,
             )
         except Exception:
