@@ -35,6 +35,7 @@ Only the Notion user configured as `MY_NOTION_USER_ID` can use update commands. 
   - `Update required flag set.` for `/update required`
   - `Notification sent to email@emailservice.com.` for `/update notify`
 - If an update command cannot be applied or its notification cannot be sent, the task receives `Command failed: ...` with a safe, concise failure reason.
+- Commands are checked even when the task is already marked Done. If a different user posts an `/update` command, it is not applied and the task receives a rejection comment. Set `MY_NOTION_USER_ID` to your exact Notion user ID.
 
 ## Configure Notion
 
@@ -182,6 +183,8 @@ uv run pywrangler tail
 ```
 
 Look for `notion_webhook_processed` after a valid comment event. A processing error appears as `notion_webhook_error`. Invalid signatures, missing configuration, or other setup problems should result in HTTP status errors visible in Wrangler logs and/or the Notion webhook delivery history.
+
+For update commands, look for `notion_webhook_processed`, then `admin_command_received` with the task and comment IDs. If the commenter is not configured in `MY_NOTION_USER_ID`, the Worker logs `admin_command_rejected` and posts an explanation on the task. Command processing failures are logged as `admin_command_error`. Commands are processed on Done tasks too.
 
 During setup, run `uv run pywrangler tail` before clicking **Resend token** in Notion. A successful verification callback logs `notion_webhook_verification_received` without logging the token. If this event does not appear, confirm the subscription's URL is exactly the deployed `/webhook` endpoint and resend the token. After the log appears, wait briefly for KV replication and retry the authenticated retrieval request. Retrieve within 15 minutes.
 

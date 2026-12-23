@@ -16,12 +16,12 @@ from logic import (
     find_active_sprint,
     is_done,
     is_human_comment,
-    is_update_command_comment,
     latest_valid_update,
     marker_index,
     owner_users,
     parse_notion_date,
     parse_timestamp,
+    parse_update_command,
     property_title,
     rich_text_plain_text,
     short_human_comments,
@@ -442,6 +442,29 @@ class Watchdog:
                     )
                 )
                 continue
+            try:
+                update_required = await self._process_admin_update_commands(
+                    task_comments,
+                    task["id"],
+                    property_title(task),
+                    task.get("url", ""),
+                    owner_users(task, self.owner_property),
+                    now,
+                    state,
+                )
+            except Exception as error:
+                task_name = property_title(task)
+                failures.append(f"{task_name}: {error}")
+                print(
+                    json.dumps(
+                        {
+                            "event": "admin_command_error",
+                            "task": task_name,
+                            "error": str(error),
+                        }
+                    )
+                )
+                continue
             if done:
                 task_records.append((task, task_comments, done))
                 continue
@@ -452,6 +475,7 @@ class Watchdog:
                     sentiment_since,
                     task_comments,
                     state,
+                    update_required,
                 )
                 counts["tasks"] = int(counts["tasks"]) + 1
                 counts["sentiment_alerts"] = (
@@ -502,15 +526,13 @@ class Watchdog:
         sentiment_since: datetime,
         comments: list[dict[str, Any]],
         state: PersistentState,
+        update_required: bool = False,
     ) -> int:
         page_id = task["id"]
         title = property_title(task)
         url = task.get("url", "")
         owners = owner_users(task, self.owner_property)
         scope = f"task:{page_id}"
-        update_required = await self._process_admin_update_commands(
-            comments, page_id, title, url, owners, now, state
-        )
         sentiment_alerts = await self._process_sentiment_comments(
             comments,
             page_id,
@@ -641,7 +663,8 @@ class Watchdog:
         scope = f"task:{page_id}"
         commands: list[tuple[datetime, dict[str, Any], dict[str, Any]]] = []
         for comment in comments:
-            command = is_update_command_comment(comment, self.manager_id)
+            text = rich_text_plain_text(comment.get("rich_text", [])).strip()
+            command = parse_update_command(text)
             if command is None:
                 continue
             comment_id = comment.get("id")
@@ -653,6 +676,43 @@ class Watchdog:
         update_required = False
         for _comment_time, comment, command in sorted(commands, key=lambda item: item[0]):
             comment_id = comment["id"]
+            author = comment.get("created_by", {})
+            if not isinstance(author, dict) or author.get("id") != self.manager_id:
+                await self._confirm_admin_command(
+                    scope,
+                    f"rejected:{comment_id}",
+                    page_id,
+                    "Command not applied: only the configured admin can use /update commands.",
+                    now,
+                    state,
+                )
+                print(
+                    json.dumps(
+                        {
+                            "event": "admin_command_rejected",
+                            "task": page_id,
+                            "comment": comment_id,
+                        }
+                    )
+                )
+                continue
+
+            print(
+                json.dumps(
+                    {
+                        "event": "admin_command_received",
+                        "task": page_id,
+                        "comment": comment_id,
+                        "action": (
+                            "done"
+                            if command["done"]
+                            else "notify"
+                            if command["notify"]
+                            else "required"
+                        ),
+                    }
+                )
+            )
             if command["done"]:
                 update_required = False
                 await self._confirm_admin_command(

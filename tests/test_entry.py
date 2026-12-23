@@ -399,6 +399,38 @@ class EntryFeatureTests(unittest.TestCase):
         self.assertIn("Update clock reset.", confirmation_text)
         self.assertIn("Update required flag set.", confirmation_text)
 
+    def test_admin_command_from_other_user_gets_rejection(self):
+        watchdog = entry.Watchdog.__new__(entry.Watchdog)
+        watchdog.manager_id = "manager-id"
+        watchdog.notion = FakeNotion()
+        state = entry.PersistentState(
+            FakeKV(), "task-key", {"version": 1, "cursor": None, "events": {}}
+        )
+        command = {
+            "id": "unauthorized-command",
+            "created_time": "2026-12-22T09:00:00Z",
+            "created_by": {"type": "person", "id": "other-user-id"},
+            "rich_text": [{"plain_text": "/update done"}],
+        }
+
+        update_required = asyncio.run(
+            watchdog._process_admin_update_commands(
+                [command],
+                "task-id",
+                "Drive train",
+                "https://notion.so/task",
+                [],
+                datetime(2026, 12, 22, 10, tzinfo=timezone.utc),
+                state,
+            )
+        )
+
+        self.assertFalse(update_required)
+        self.assertIn(
+            "Command not applied: only the configured admin",
+            repr(watchdog.notion.added_comments),
+        )
+
     def test_admin_notify_failure_posts_failure_comment(self):
         watchdog = entry.Watchdog.__new__(entry.Watchdog)
         watchdog.manager_id = "manager-id"
