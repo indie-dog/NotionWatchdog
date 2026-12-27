@@ -1459,7 +1459,7 @@ class Default(WorkerEntrypoint):
 
     async def scheduled(self, controller, env, ctx):
         try:
-            result = await Watchdog(env).run()
+            result = await Watchdog(self.env).run()
             print(json.dumps({"event": "watchdog_complete", **result}))
         except Exception as error:
             print(json.dumps({"event": "watchdog_error", "error": str(error)}))
