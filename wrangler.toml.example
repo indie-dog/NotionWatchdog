@@ -1,0 +1,42 @@
+name = "notion-task-sprint-watchdog"
+main = "src/entry.py"
+compatibility_date = "2026-12-22"
+compatibility_flags = [ "python_workers" ]
+
+[vars]
+OWNER_PROPERTY = "Assignees"
+STATUS_PROPERTY = "Status"
+SPRINT_RELATION_PROPERTY = "Sprint"
+DONE_STATUSES = "Done"
+MIN_COMMENT_CHARS = "30"
+SPRINT_DATE_PROPERTY = "Dates"
+SENTIMENT_THRESHOLD = "-0.35"
+DAILY_DIGEST_HOUR_UTC = "19"
+
+[triggers]
+crons = ["0 * * * *"]
+
+[[kv_namespaces]]
+binding = "WATCHDOG_STATE"
+id = ""
+
+# ...
+[observability]
+enabled = false
+head_sampling_rate = 1
+redact_query_string = false
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+persist = true
+
+[observability.issue_detection]
+enabled = true
+
